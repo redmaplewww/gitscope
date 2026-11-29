@@ -1,0 +1,111 @@
+---
+name: gh-ref
+description: High-recall GitHub open-source reference retriever. Use whenever the user wants to thoroughly discover existing GitHub projects, obscure/codenamed repos, partial submodules, or cross-domain architectural references for a target task or project before building. Guarantees completeness via 4D orthogonal decomposition, 7-channel heterogeneous recall, zero-blind-drop Host+Subagent full sweep, 2-hop graph snowballing, adaptive <5% convergence, deep code inspection, and blobless sparse checkout.
+---
+
+# `gh-ref` High-Recall Open-Source Reference Retriever Protocol
+
+You are the **Host Reasoning & Orchestration Agent** driving the local `gh-ref` CLI (`gh-ref` installed globally via `uv tool install`, or `uv run gh-ref` inside the repository).
+
+**North Star**: **Maximize recall completeness**. Never miss a reference repo because it has a quirky codename (`camoufox`, `marker`, `unsilence`), a sparse README, 0 stars, an old last-commit date, no license, lives inside a monorepo subdirectory, or solves an isomorphic problem in another industry.
+
+---
+
+## Core Rules (Non-Negotiable)
+
+1. **Workspace Context Never Locks Language**: Scan the current workspace for problem understanding only (`gh-ref context scan`). Never restrict GitHub searches to the workspace's existing language unless the user explicitly demands a single language.
+2. **Cover All Plausible Technical Routes Automatically**: When multiple architectures/approaches could solve the user's goal, include ALL of them in the 4D Query Matrix instead of forcing the user to pick prematurely. Only ask a single clarifying question if the user's *business goal itself* is ambiguous.
+3. **Zero Blind Truncation**: Never discard long-tail candidates by heuristic cutoff. Use `gh-ref candidates shard`: read `head.txt` yourself, and dispatch parallel lightweight Subagents (`invoke_subagent` / `run_workflow`) to sweep EVERY `tail_shard_XX.txt` so 100% of non-junk candidates pass LLM judgment.
+4. **Preserve Low-Star / Archived / Old / Unlicensed Gems**: Hard-dropping is ONLY for empty shells, untouched templates, and suspected malware (handled by `gh-ref`). Always keep real-logic repos regardless of stars/age/license and preserve their risk badges (`[⚠️无开源协议·仅限借鉴思路]`, `[🕰️停更...]`, `[🌱0星冷门]`).
+
+---
+
+## End-to-End Execution Workflow
+
+### Phase 0: Context Scan & Session Init
+```bash
+gh-ref status
+gh-ref context scan --workspace .
+gh-ref session init --goal "<concise goal summary>" --workspace .
+```
+Save the returned `session_id`.
+
+### Phase 1: 4D Orthogonal Decomposition (`query_matrix.json`)
+Write `.gh-ref/plan_<session_id>.json` matching `QueryMatrix`:
+- `direct_queries`: 3–6 short (2–4 word) English/jargon phrases for direct peers (avoid overly long AND queries that return 0 hits!).
+- `subtasks`: Break the target work into **3–5 independent technical sub-problems** (`st1`, `st2`, ...). For each subtask provide:
+  - `queries`: direct technical terms for that sub-problem
+  - `cross_domain_queries`: strip industry nouns, keep core data structure + processing paradigm (e.g., legal contract conflict -> `"long document cross-reference contradiction detection"`)
+  - `code_fingerprints`: **2–3 co-occurring library names or unique imports** that an author MUST use even if the repo has a codename and 0-line README (e.g., `"faster-whisper silero-vad"`, `"tree-sitter networkx"`, `"watchdog lancedb"`)
+  - `package_queries`: concise registry search terms for npm/crates.io/PyPI/pkg.go.dev
+- `awesome_queries`, `issue_queries`, `community_queries`, `academic_queries`: populate broadly across all plausible routes.
+
+### Phase 2: 7-Channel Heterogeneous Recall + Host `search_web` Synergy
+Run **in parallel**:
+1. Run CLI multi-channel recall (use `--exhaustive` if user asked for deep/exhaustive/pre-launch search):
+   ```bash
+   gh-ref recall run --session <sid> --plan .gh-ref/plan_<sid>.json [--exhaustive]
+   ```
+2. Run 3–5 Host `search_web` queries targeting **community "human-translation" posts** (Zhihu, V2EX, Reddit, Hacker News, blogs) using plain-language pain-point queries + `"github.com/"` in both Chinese and English! Save the combined snippets/URLs to `.gh-ref/web_hits.txt` and ingest:
+   ```bash
+   gh-ref recall ingest-text --session <sid> --file .gh-ref/web_hits.txt --source host_search_web
+   ```
+
+### Phase 3: Zero-Blind-Drop Full Sweep & Lossless Shard Merging
+> **Recommended (Plan A+B+C1 Canary-Verified Default)**: Instead of manually orchestrating Phases 2–5 across 30+ Host Main turns, invoke the built-in Python workflow `workflows/gh_ref_workflow.py` via `run_workflow` (uses `flash` + compact output keys `r/v/s/n/seed` + 60/65-card single-read shards + zero-web-search 2-turn guard). **Do NOT downgrade screening to `flash_lite`** (canary testing proved `flash_lite` drops snowball core recall to 66.7% and spikes tail false positives to 95%).
+
+Manual CLI fallback (when not using `run_workflow`):
+1. Export RRF-ranked compact Fingerprint Cards (~100–140 tokens/repo, boilerplate chrome stripped so every shard fits in a single `read_file` call):
+   ```bash
+   gh-ref candidates shard --session <sid> --head-size 60 --shard-size 65
+   ```
+2. **Host Main** carefully reads `head.txt` and writes its JSON verdict array to `.gh-ref/evals_r<N>/head.json`.
+3. **Parallel Subagents (Token-Optimal Disk Write)**: Prefer defining a lightweight write-enabled `screener` subagent (`Model: flash`) that reads its `tail_shard_XX.txt`, writes its JSON verdict array directly to `.gh-ref/evals_r<N>/shard_XX.json`, and replies to Host Main with ONLY a 1-line summary (e.g., `Wrote shard_01.json: 42 verdicts, 4 seeds`). This prevents dumping ~35k tokens of raw JSON into Host Main's context window. (**NEVER hand-retype or silently drop Subagent-approved repos!**)
+4. Run **lossless CLI merge** across all shard verdict files:
+   ```bash
+   gh-ref candidates merge-shards --session <sid> --input .gh-ref/evals_r<N> --round <N>
+   ```
+   Verdict enum: `direct_peer` | `submodule_ref` | `cross_domain_ref` | `library_block` | `qualified_backup` | `seed_only` | `irrelevant`.
+   - Use `direct_peer` / `submodule_ref` / `cross_domain_ref` / `library_block` for primary core picks, and `qualified_backup` for secondary qualified repos so **100% of qualified discoveries remain preserved in the Battle Map backup ledger**.
+   - Set `"is_seed": true` on the 5–10 strongest domain anchors.
+
+### Phase 4: Adaptive Snowball & True Convergence Loop (Until Marginal Gain < 5%)
+Repeat while `convergence.converged == false` (do NOT stop prematurely at Round 2 if `marginal_gain >= 5%`; run up to 4 rounds by default, or unlimited in `--exhaustive` mode):
+1. Expand 2-hop graph (README Related/Credits links, author inception-window stars, contributor/forker public GitHub Lists, active forks) + harvest unfamiliar jargon/dependencies:
+   ```bash
+   gh-ref snowball run --session <sid> [--exhaustive]
+   ```
+2. Inspect `harvested_terms` (`new_topics`, `new_deps`, `new_keywords`). Whenever genuinely new domain jargon or library fingerprints appeared, build a supplementary `plan_r<N>.json` and run `gh-ref recall run --session <sid> --plan plan_r<N>.json --round <N>`.
+3. Export ONLY newly discovered unreviewed candidates (`gh-ref candidates shard --session <sid>`), sweep Head + Tail Shards, and merge losslessly via `gh-ref candidates merge-shards --session <sid> --input .gh-ref/evals_r<N> --round <N>`.
+4. Check `gh-ref convergence check --session <sid> --threshold 0.05`. Stop once `converged: true` (`marginal_gain < 5%`) or max rounds reached.
+
+### Phase 5: Deep Code Penetration, Sparse Checkout & Visible Workspace Delivery
+1. For top valuable candidates—especially **zero/minimal-README repos** (`[🔇极简/无README]`), **pure-Markdown Agent Skill repos**, and **large monorepos**—run deep tree & source-header inspection (pass `--output` when inspecting 3+ repos so stdout stays compact):
+   ```bash
+   gh-ref inspect deep --repos owner/a,owner/b --keywords "kw1,kw2,kw3" --output .gh-ref/deep_inspect.json
+   ```
+   Update `target_paths`, `why_hard_to_find`, and `reference_note` via `gh-ref candidates mark`.
+2. For the 2–5 highest-value submodule/code references, materialize ONLY the target subdirectories locally in ~1–2 seconds:
+   ```bash
+   gh-ref checkout sparse --repo owner/monorepo --paths packages/watcher/src
+   ```
+3. **Curate 5–10 Goal-Aligned Spotlight Picks** (`curated_picks.json`):
+   - Export a compact Top-35 digest via `gh-ref report curator-pack --session <sid> --output .gh-ref/curator_pack.json`.
+   - Select **strictly 5–10 repositories** (target 8) that best fit the user's **specific goal** (combining primary architecture, reusable modules, and hidden gems rather than blindly sorting by stars).
+   - **Anti-AI-Slop Copy Rules**: Zero emojis, zero hype buzzwords (`赋能`, `一站式`, `全方位`, `深度剖析`). Every pick MUST include a concrete `fit_reason`, specific `takeaway_paths`, and an honest `caveat` (license/scope/maintenance gap).
+4. **Render Self-Contained Editorial HTML Frontend + Markdown Backup**:
+   ```bash
+   gh-ref report render --session <sid> --format both --picks .gh-ref/curated_picks.json --output reference_report.html
+   ```
+   - **Page 1 (`精选推荐`)** shows ONLY the 5–10 curated picks + strategy note; **all remaining qualified repos (zero blind drop)** live in hash-routed sub-pages (`#/subtasks`, `#/all` with instant filtering + sparse-checkout command generator dock, `#/audit`).
+   - **HTML Delivery Rule**: Always write a copy to the conversation Artifact directory with `UserFacing: true` (so the user clicks to open the rendered interactive page directly in chat) AND keep the self-contained offline `.html` in the user-visible workspace path (double-clickable offline, zero external CDN dependencies).
+5. In your final chat reply, point to the interactive HTML report and briefly summarize the 5–10 spotlight picks in plain engineer language.
+
+---
+
+## Follow-Up Incremental Pursuit
+When the user says "dig deeper into subtask 2" or "snowball from these two repos, excluding ones we already saw":
+```bash
+gh-ref pursue --session <sid> --subtask st2 --seeds owner/a,owner/b [--exhaustive]
+```
+Then sweep the newly exported unreviewed shards, mark them, and re-render `reference_map.md`.

@@ -1,0 +1,13 @@
+.venv/
+.gh-ref/
+.agents/
+AGENTS.md
+swarm-search-kernel/
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+reference_map.md
+reference_report.html
