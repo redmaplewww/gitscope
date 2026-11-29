@@ -879,7 +879,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
 <body>
 <div id="shell" class="shell narrow-view">
   <header class="masthead">
-    <div class="eyebrow" id="eyebrow">gh-ref · 开源参考选型简报</div>
+    <div class="eyebrow" id="eyebrow">GitScope · 开源参考选型简报</div>
     <h1 class="doc-title" id="doc-title"></h1>
     <div class="meta-strip" id="meta-strip"></div>
   </header>
@@ -955,7 +955,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
   function renderMasthead() {
     const m = DATA.meta;
     document.getElementById("eyebrow").textContent =
-      "gh-ref · " + m.session_id + " · " + m.generated_date;
+      "GitScope · " + m.session_id + " · " + m.generated_date;
     document.getElementById("doc-title").textContent = m.title;
     const convTxt = m.converged
       ? m.rounds + " 轮收敛 (" + m.marginal_gain_pct + "%)"
@@ -1278,7 +1278,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
       ? junkEntries.map(([k, v]) => k + ": " + v).join(" · ")
       : "无";
 
-    const pursueCmd = "gh-ref pursue --session " + m.session_id + " --subtask S1 --seeds " +
+    const pursueCmd = "gitscope pursue --session " + m.session_id + " --subtask S1 --seeds " +
       (DATA.picks.slice(0, 2).map(p => p.repo).join(",") || "owner/repo");
 
     document.getElementById("view-root").innerHTML =
@@ -1355,14 +1355,14 @@ _HTML_TEMPLATE = r"""<!doctype html>
     const cmds = Array.from(state.selected).map(name => {
       const r = repoMap.get(name);
       const paths = (r && r.paths && r.paths.length) ? r.paths.slice(0, 3).join(",") : "SKILL.md,README.md";
-      return "gh-ref checkout sparse --repo " + name + ' --paths "' + paths + '"';
+      return "gitscope checkout sparse --repo " + name + ' --paths "' + paths + '"';
     });
     copyWithFeedback(this, cmds.join("\n"));
   });
 
   document.getElementById("btn-copy-pursue").addEventListener("click", function () {
     const seeds = Array.from(state.selected).join(",");
-    const cmd = "gh-ref pursue --session " + DATA.meta.session_id + " --subtask S1 --seeds " + seeds;
+    const cmd = "gitscope pursue --session " + DATA.meta.session_id + " --subtask S1 --seeds " + seeds;
     copyWithFeedback(this, cmd);
   });
 
@@ -1416,6 +1416,6 @@ def render_battle_map_html(
         checkouts=checkouts,
         curated=curated,
     )
-    page_title = html.escape(f"{payload['meta']['title']} · gh-ref 选型简报")
+    page_title = html.escape(f"{payload['meta']['title']} · GitScope 选型简报")
     json_blob = _safe_json_for_script(payload)
     return _HTML_TEMPLATE.replace("__PAGE_TITLE__", page_title).replace("__PAYLOAD_JSON__", json_blob)

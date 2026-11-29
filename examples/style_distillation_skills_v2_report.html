@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>文风蒸馏与个人声纹 Agent Skill 选型简报 · gh-ref 选型简报</title>
+<title>文风蒸馏与个人声纹 Agent Skill 选型简报 · GitScope 选型简报</title>
 <style>
   :root {
     --bg: #FAF9F6;
@@ -540,7 +540,7 @@
 <body>
 <div id="shell" class="shell narrow-view">
   <header class="masthead">
-    <div class="eyebrow" id="eyebrow">gh-ref · 开源参考选型简报</div>
+    <div class="eyebrow" id="eyebrow">GitScope · 开源参考选型简报</div>
     <h1 class="doc-title" id="doc-title"></h1>
     <div class="meta-strip" id="meta-strip"></div>
   </header>
@@ -616,7 +616,7 @@
   function renderMasthead() {
     const m = DATA.meta;
     document.getElementById("eyebrow").textContent =
-      "gh-ref · " + m.session_id + " · " + m.generated_date;
+      "GitScope · " + m.session_id + " · " + m.generated_date;
     document.getElementById("doc-title").textContent = m.title;
     const convTxt = m.converged
       ? m.rounds + " 轮收敛 (" + m.marginal_gain_pct + "%)"
@@ -939,7 +939,7 @@
       ? junkEntries.map(([k, v]) => k + ": " + v).join(" · ")
       : "无";
 
-    const pursueCmd = "gh-ref pursue --session " + m.session_id + " --subtask S1 --seeds " +
+    const pursueCmd = "gitscope pursue --session " + m.session_id + " --subtask S1 --seeds " +
       (DATA.picks.slice(0, 2).map(p => p.repo).join(",") || "owner/repo");
 
     document.getElementById("view-root").innerHTML =
@@ -1016,14 +1016,14 @@
     const cmds = Array.from(state.selected).map(name => {
       const r = repoMap.get(name);
       const paths = (r && r.paths && r.paths.length) ? r.paths.slice(0, 3).join(",") : "SKILL.md,README.md";
-      return "gh-ref checkout sparse --repo " + name + ' --paths "' + paths + '"';
+      return "gitscope checkout sparse --repo " + name + ' --paths "' + paths + '"';
     });
     copyWithFeedback(this, cmds.join("\n"));
   });
 
   document.getElementById("btn-copy-pursue").addEventListener("click", function () {
     const seeds = Array.from(state.selected).join(",");
-    const cmd = "gh-ref pursue --session " + DATA.meta.session_id + " --subtask S1 --seeds " + seeds;
+    const cmd = "gitscope pursue --session " + DATA.meta.session_id + " --subtask S1 --seeds " + seeds;
     copyWithFeedback(this, cmd);
   });
 

@@ -48,8 +48,8 @@ EXHAUSTIVE = bool(args.get("exhaustive", False))
 
 
 def run_cli(cmd_args: list[str]) -> dict:
-    gh_ref_bin = shutil.which("gh-ref")
-    base_cmd = [gh_ref_bin] if gh_ref_bin else ["uv", "run", "gh-ref"]
+    cli_bin = shutil.which("gitscope") or shutil.which("gh-ref")
+    base_cmd = [cli_bin] if cli_bin else ["uv", "run", "gitscope"]
     proc = subprocess.run(
         [*base_cmd, *cmd_args],
         capture_output=True,

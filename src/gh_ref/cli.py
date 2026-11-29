@@ -32,8 +32,8 @@ from gh_ref.snowball.convergence import harvest_unfamiliar_terms
 from gh_ref.workspace import scan_workspace
 
 app = typer.Typer(
-    name="gh-ref",
-    help="High-recall GitHub open-source reference retriever for Host AI Agents.",
+    name="gitscope",
+    help="GitScope: High-recall GitHub open-source reference retriever for Host AI Agents.",
     no_args_is_help=True,
 )
 context_app = typer.Typer(help="Workspace context scanning.")
