@@ -314,6 +314,11 @@ def _normalize_eval_item(raw_item: dict[str, Any], round_num: int, reviewer: str
         item["repo_full_name"] = item.pop("r")
     if "verdict" not in item and "v" in item:
         item["verdict"] = item.pop("v")
+    if "category" not in item:
+        for alias in ("c", "cat"):
+            if alias in item:
+                item["category"] = item.pop(alias)
+                break
     if "mapped_subtasks" not in item:
         for alias in ("subtask_ids", "subtasks", "s"):
             if alias in item:
@@ -390,8 +395,10 @@ def cmd_candidates_merge_shards(
                         merged[rl] = rec
                     else:
                         if VERDICT_PRIORITY.get(rec.verdict, 0) > VERDICT_PRIORITY.get(prev.verdict, 0):
-                            # Preserve seed flag and union subtasks/paths
+                            # Preserve seed flag, category, and union subtasks/paths
                             rec.is_seed = rec.is_seed or prev.is_seed
+                            if not rec.category and prev.category:
+                                rec.category = prev.category
                             for st in prev.mapped_subtasks:
                                 if st not in rec.mapped_subtasks:
                                     rec.mapped_subtasks.append(st)
@@ -401,6 +408,8 @@ def cmd_candidates_merge_shards(
                             merged[rl] = rec
                         else:
                             prev.is_seed = prev.is_seed or rec.is_seed
+                            if not prev.category and rec.category:
+                                prev.category = rec.category
                             for st in rec.mapped_subtasks:
                                 if st not in prev.mapped_subtasks:
                                     prev.mapped_subtasks.append(st)
@@ -459,8 +468,13 @@ def rank_snowball_seeds(
     evals: dict[str, EvaluationRecord],
     hits_grouped: dict[str, list[dict[str, Any]]],
     repos_map: dict[str, RepoRecord],
+    subtask_ids: list[str] | None = None,
 ) -> list[str]:
-    """Rank candidate snowball seeds by is_seed -> direct_peer -> orthogonal RRF -> stars."""
+    """Rank candidate snowball seeds by is_seed -> direct_peer -> orthogonal RRF -> stars.
+
+    When `subtask_ids` is provided, round-robin interleaves top seeds across all subtasks
+    first so no subdomain (e.g. microscopic MD/DFT vs macro CFD) is starved during snowball.
+    """
     eligible = [
         e
         for e in evals.values()
@@ -481,7 +495,32 @@ def rank_snowball_seeds(
             rl,
         )
 
-    return [e.repo_full_name for e in sorted(eligible, key=_sort_key)]
+    ranked_all = sorted(eligible, key=_sort_key)
+    if not subtask_ids:
+        return [e.repo_full_name for e in ranked_all]
+
+    # Round-robin interleave up to 3 top seeds per subtask, then append remaining globally
+    out: list[str] = []
+    seen: set[str] = set()
+    per_st_buckets = {
+        sid: [e for e in ranked_all if sid in e.mapped_subtasks]
+        for sid in subtask_ids
+    }
+    for depth in range(3):
+        for sid in subtask_ids:
+            bucket = per_st_buckets[sid]
+            for e in bucket:
+                rl = e.repo_full_name.lower()
+                if rl not in seen:
+                    seen.add(rl)
+                    out.append(e.repo_full_name)
+                    break
+    for e in ranked_all:
+        rl = e.repo_full_name.lower()
+        if rl not in seen:
+            seen.add(rl)
+            out.append(e.repo_full_name)
+    return out
 
 
 @snowball_app.command("run")
@@ -511,7 +550,15 @@ def cmd_snowball_run(
                 hits_grouped = await store.get_session_hits_grouped(session)
                 all_eval_names = [e.repo_full_name for e in evals.values()]
                 cached_eval_repos = await store.get_cached_repos(all_eval_names)
-                seed_names = rank_snowball_seeds(evals, hits_grouped, cached_eval_repos)
+                matrix_raw_s = sess.get("query_matrix") or {}
+                st_ids_for_seed = [
+                    str(st.get("id"))
+                    for st in (matrix_raw_s.get("subtasks") or [])
+                    if isinstance(st, dict) and st.get("id")
+                ]
+                seed_names = rank_snowball_seeds(
+                    evals, hits_grouped, cached_eval_repos, subtask_ids=st_ids_for_seed
+                )
 
             if not seed_names:
                 return {
@@ -655,14 +702,140 @@ def cmd_checkout_sparse(
     _emit_json(res)
 
 
+def build_stratified_curator_pack(
+    session_id: str,
+    goal_text: str,
+    matrix: QueryMatrix | None,
+    evals: dict[str, EvaluationRecord],
+    hits_grouped: dict[str, list[dict[str, Any]]],
+    rmap: dict[str, RepoRecord],
+    top: int = 44,
+) -> dict[str, Any]:
+    """Build a subtask-stratified Curator digest + full corpus taxonomy summary.
+
+    Guarantees balanced representation across every subtask (so one popular domain
+    never crowds out microscopic/niche domains from the Curator's spotlight window).
+    """
+    valuable = [e for e in evals.values() if e.verdict in VALUABLE_VERDICTS]
+    core = [e for e in valuable if e.verdict in CORE_VERDICTS]
+
+    scored: list[tuple[float, EvaluationRecord, RepoRecord, list[str]]] = []
+    for e in core:
+        rl = e.repo_full_name.lower()
+        rec = rmap.get(rl) or RepoRecord(repo_full_name=e.repo_full_name)
+        hits = hits_grouped.get(rl, [])
+        rrf = compute_rrf_score(hits)[0] if hits else 0.0
+        chs = sorted({str(h["channel"]) for h in hits})
+        bonus = (1.25 if e.is_seed else 1.0) * (1.15 if e.verdict == "direct_peer" else 1.0)
+        # Mild log-like star tie-breaker so proven community flagships aren't drowned by random 0-star hits
+        star_term = min(rec.stars, 3000) / 15000.0
+        scored.append((rrf * bonus + star_term, e, rec, chs))
+    scored.sort(key=lambda x: (-x[0], -x[2].stars, x[1].repo_full_name.lower()))
+
+    subtask_specs = matrix.subtasks if matrix else []
+    subtask_ids = [st.id for st in subtask_specs]
+
+    # Stratified selection: guarantee balanced quota per subtask first, then fill remaining globally
+    chosen: list[tuple[float, EvaluationRecord, RepoRecord, list[str]]] = []
+    chosen_lowers: set[str] = set()
+    if subtask_ids:
+        per_st_quota = max(5, (top - 6) // max(len(subtask_ids), 1))
+        for st_id in subtask_ids:
+            taken = 0
+            for tup in scored:
+                if taken >= per_st_quota:
+                    break
+                rl = tup[1].repo_full_name.lower()
+                if rl in chosen_lowers:
+                    continue
+                if st_id in tup[1].mapped_subtasks:
+                    chosen.append(tup)
+                    chosen_lowers.add(rl)
+                    taken += 1
+
+    # Fill remaining slots globally (including hidden 0-README / low-star high-RRF gems)
+    for tup in scored:
+        if len(chosen) >= top:
+            break
+        rl = tup[1].repo_full_name.lower()
+        if rl not in chosen_lowers:
+            chosen.append(tup)
+            chosen_lowers.add(rl)
+
+    # Full-corpus taxonomy overview (subtasks + LLM categories) across ALL valuable repos
+    subtask_summary: list[dict[str, Any]] = []
+    for st in subtask_specs:
+        st_repos = [
+            (e, rmap.get(e.repo_full_name.lower()) or RepoRecord(repo_full_name=e.repo_full_name))
+            for e in valuable
+            if st.id in e.mapped_subtasks
+        ]
+        st_repos.sort(key=lambda x: (x[0].verdict not in CORE_VERDICTS, -x[1].stars))
+        subtask_summary.append(
+            {
+                "id": st.id,
+                "name": st.name,
+                "total_count": len(st_repos),
+                "core_count": sum(1 for e, _ in st_repos if e.verdict in CORE_VERDICTS),
+                "top_reps": [r.repo_full_name for _, r in st_repos[:4]],
+            }
+        )
+
+    cat_groups: dict[str, list[tuple[EvaluationRecord, RepoRecord]]] = {}
+    for e in valuable:
+        cat = (e.category or "").strip() or "未细分"
+        rec = rmap.get(e.repo_full_name.lower()) or RepoRecord(repo_full_name=e.repo_full_name)
+        cat_groups.setdefault(cat, []).append((e, rec))
+    category_summary = []
+    for cat, pairs in sorted(cat_groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        pairs.sort(key=lambda x: (x[0].verdict not in CORE_VERDICTS, -x[1].stars))
+        category_summary.append(
+            {
+                "category": cat,
+                "count": len(pairs),
+                "top_reps": [r.repo_full_name for _, r in pairs[:3]],
+            }
+        )
+
+    items = []
+    for _, e, rec, chs in chosen:
+        paths = e.target_paths or list(rec.code_headers.keys())[:4] or filter_signal_tree_entries(rec.root_entries, limit=4)
+        items.append(
+            {
+                "repo": rec.repo_full_name,
+                "verdict": e.verdict,
+                "category": e.category,
+                "subtasks": e.mapped_subtasks,
+                "stars": rec.stars,
+                "lang": rec.primary_lang,
+                "license": rec.license_spdx or "NoLicense",
+                "pushed": (rec.pushed_at or "")[:7],
+                "readme_bytes": rec.readme_length,
+                "channels": chs[:4],
+                "paths": paths,
+                "note": (e.reference_note or rec.description)[:200],
+            }
+        )
+
+    return {
+        "session_id": session_id,
+        "goal": goal_text,
+        "total_valuable": len(valuable),
+        "total_core": len(core),
+        "subtask_summary": subtask_summary,
+        "category_summary": category_summary[:20],
+        "candidates": items,
+    }
+
+
 @report_app.command("curator-pack")
 def cmd_report_curator_pack(
     session: str = typer.Option(..., "--session", "-s", help="Session ID"),
-    top: int = typer.Option(35, "--top", help="Max diverse core repos to include in curator digest"),
+    top: int = typer.Option(44, "--top", help="Max subtask-stratified core repos to include in curator digest"),
     output: Path = typer.Option(Path(".gh-ref/curator_pack.json"), "--output", "-o", help="Output JSON digest for Curator agent"),
     db: Path = typer.Option(DEFAULT_DB, "--db", help="Path to SQLite state DB"),
 ) -> None:
-    """Export a compact digest of top diverse core repos so the Curator picks 5-10 goal-aligned spotlights."""
+    """Export a subtask-stratified digest + full taxonomy summary so the Curator never starves niche domains."""
 
     async def _run() -> dict[str, Any]:
         async with StateStore(db) as store:
@@ -671,47 +844,26 @@ def cmd_report_curator_pack(
                 raise typer.BadParameter(f"Session not found: {session}")
             hits_grouped = await store.get_session_hits_grouped(session)
             evals = await store.get_evaluations(session)
-            core = [e for e in evals.values() if e.verdict in CORE_VERDICTS]
-            rmap = await store.get_cached_repos([e.repo_full_name for e in core])
-
-            scored: list[tuple[float, EvaluationRecord, RepoRecord, list[str]]] = []
-            for e in core:
-                rl = e.repo_full_name.lower()
-                rec = rmap.get(rl) or RepoRecord(repo_full_name=e.repo_full_name)
-                hits = hits_grouped.get(rl, [])
-                rrf = compute_rrf_score(hits)[0] if hits else 0.0
-                chs = sorted({str(h["channel"]) for h in hits})
-                bonus = (1.3 if e.is_seed else 1.0) * (1.15 if e.verdict == "direct_peer" else 1.0)
-                scored.append((rrf * bonus + min(rec.stars, 8000) / 80000.0, e, rec, chs))
-            scored.sort(key=lambda x: (-x[0], -x[2].stars))
-
-            items = []
-            for _, e, rec, chs in scored[:top]:
-                paths = e.target_paths or list(rec.code_headers.keys())[:4] or filter_signal_tree_entries(rec.root_entries, limit=4)
-                items.append(
-                    {
-                        "repo": rec.repo_full_name,
-                        "verdict": e.verdict,
-                        "subtasks": e.mapped_subtasks,
-                        "stars": rec.stars,
-                        "lang": rec.primary_lang,
-                        "license": rec.license_spdx or "NoLicense",
-                        "pushed": (rec.pushed_at or "")[:7],
-                        "readme_bytes": rec.readme_length,
-                        "channels": chs[:4],
-                        "paths": paths,
-                        "note": (e.reference_note or rec.description)[:200],
-                    }
-                )
-            pack = {
-                "session_id": session,
-                "goal": sess.get("goal_text", ""),
-                "total_core": len(core),
-                "candidates": items,
-            }
+            valuable_names = [e.repo_full_name for e in evals.values() if e.verdict in VALUABLE_VERDICTS]
+            rmap = await store.get_cached_repos(valuable_names)
+            matrix_raw = sess.get("query_matrix") or {}
+            matrix = QueryMatrix.model_validate(matrix_raw) if matrix_raw.get("goal") else None
+            pack = build_stratified_curator_pack(
+                session_id=session,
+                goal_text=sess.get("goal_text", ""),
+                matrix=matrix,
+                evals=evals,
+                hits_grouped=hits_grouped,
+                rmap=rmap,
+                top=top,
+            )
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(json.dumps(pack, ensure_ascii=False, indent=2), encoding="utf-8")
-            return {"output_path": str(output.resolve()).replace("\\", "/"), "candidate_count": len(items)}
+            return {
+                "output_path": str(output.resolve()).replace("\\", "/"),
+                "candidate_count": len(pack["candidates"]),
+                "subtask_counts": {s["id"]: s["total_count"] for s in pack["subtask_summary"]},
+            }
 
     _emit_json(asyncio.run(_run()))
 

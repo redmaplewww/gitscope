@@ -22,8 +22,17 @@ async def run_snowball_expansion(
 ) -> tuple[list[RecallHit], dict[str, Any]]:
     """Run all 4 snowball graph edges across unexpanded seeds with cursor deduplication."""
     expanded = await store.get_expanded_cursors(session_id)
-    max_seeds = 16 if exhaustive else 8
-    active_seeds = seeds[:max_seeds]
+    max_seeds = 20 if exhaustive else 12
+    # Skip seeds whose all 4 graph edges are already expanded so Round 2/3/4 keep discovering new frontiers
+    unexpanded_seeds = [
+        s
+        for s in seeds
+        if any(
+            (s.repo_full_name.lower(), edge) not in expanded
+            for edge in ("readme_links", "author_stars", "active_forks", "user_lists")
+        )
+    ]
+    active_seeds = unexpanded_seeds[:max_seeds]
 
     coros: list[Any] = []
     meta: list[tuple[str, str]] = []  # (seed_name, edge_type)

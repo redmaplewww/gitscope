@@ -43,16 +43,28 @@ async def search_github_repos_sliced(
     Prevents GitHub's 1000-result cap and high-star bias from hiding low-star niche gems
     or freshly created modern implementations.
     """
+    # Recall-first fairness: round-robin interleave subtask queries FIRST so no subdomain
+    # (e.g. microscopic MD/DFT vs macro CFD) is ever starved by query caps.
     tasks_spec: list[tuple[str, str, list[str]]] = []
+    subtask_buckets: list[list[tuple[str, str, list[str]]]] = []
+    for st in matrix.subtasks:
+        bucket: list[tuple[str, str, list[str]]] = []
+        for q in st.queries:
+            bucket.append(("gh_repo_subtask", q, [st.id]))
+        for q in st.cross_domain_queries:
+            bucket.append(("gh_repo_cross", q, [st.id]))
+        if bucket:
+            subtask_buckets.append(bucket)
+    max_b = max((len(b) for b in subtask_buckets), default=0)
+    for idx in range(max_b):
+        for b in subtask_buckets:
+            if idx < len(b):
+                tasks_spec.append(b[idx])
+
     for q in matrix.direct_queries:
         tasks_spec.append(("gh_repo_direct", q, []))
     for q in matrix.cross_domain_queries:
         tasks_spec.append(("gh_repo_cross", q, []))
-    for st in matrix.subtasks:
-        for q in st.queries:
-            tasks_spec.append(("gh_repo_subtask", q, [st.id]))
-        for q in st.cross_domain_queries:
-            tasks_spec.append(("gh_repo_cross", q, [st.id]))
 
     # Deduplicate exact queries while merging subtask hints
     merged: dict[str, tuple[str, list[str]]] = {}
@@ -69,10 +81,10 @@ async def search_github_repos_sliced(
                     existing_ids.append(sid)
             merged[q_clean] = (existing_ch, existing_ids)
 
-    max_queries = 40 if exhaustive else 22
+    max_queries = 50 if exhaustive else 28
     query_items = list(merged.items())[:max_queries]
     per_page = 40 if exhaustive else 25
-    slice_threshold = 200 if exhaustive else 600
+    slice_threshold = 200 if exhaustive else 350
 
     hits: list[RecallHit] = []
 

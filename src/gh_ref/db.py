@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS evaluations (
     repo_full_name TEXT NOT NULL,
     repo_lower TEXT NOT NULL,
     verdict TEXT NOT NULL,
+    category TEXT DEFAULT '',
     mapped_subtasks_json TEXT DEFAULT '[]',
     target_paths_json TEXT DEFAULT '[]',
     why_hard_to_find TEXT DEFAULT '',
@@ -161,6 +162,11 @@ class StateStore:
         self._conn = await aiosqlite.connect(str(self.db_path))
         self._conn.row_factory = aiosqlite.Row
         await self._conn.executescript(SCHEMA_SQL)
+        # Backward-compatible schema migration for existing SQLite databases
+        cur = await self._conn.execute("PRAGMA table_info(evaluations)")
+        cols = {row["name"] for row in await cur.fetchall()}
+        if "category" not in cols:
+            await self._conn.execute("ALTER TABLE evaluations ADD COLUMN category TEXT DEFAULT ''")
         await self._conn.commit()
 
     async def close(self) -> None:
@@ -473,6 +479,7 @@ class StateStore:
                 e.repo_full_name,
                 e.repo_full_name.lower(),
                 e.verdict,
+                e.category,
                 json.dumps(e.mapped_subtasks, ensure_ascii=False),
                 json.dumps(e.target_paths, ensure_ascii=False),
                 e.why_hard_to_find,
@@ -487,12 +494,16 @@ class StateStore:
         await self.conn.executemany(
             """
             INSERT INTO evaluations (
-                session_id, repo_full_name, repo_lower, verdict,
+                session_id, repo_full_name, repo_lower, verdict, category,
                 mapped_subtasks_json, target_paths_json, why_hard_to_find,
                 reference_note, reviewed_by, is_seed, round_num, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(session_id, repo_lower) DO UPDATE SET
                 verdict = excluded.verdict,
+                category = CASE
+                    WHEN excluded.category != '' THEN excluded.category
+                    ELSE evaluations.category
+                END,
                 mapped_subtasks_json = excluded.mapped_subtasks_json,
                 target_paths_json = excluded.target_paths_json,
                 why_hard_to_find = CASE
@@ -522,6 +533,7 @@ class StateStore:
             rec = EvaluationRecord(
                 repo_full_name=row["repo_full_name"],
                 verdict=row["verdict"],
+                category=row["category"] or "",
                 mapped_subtasks=json.loads(row["mapped_subtasks_json"] or "[]"),
                 target_paths=json.loads(row["target_paths_json"] or "[]"),
                 why_hard_to_find=row["why_hard_to_find"] or "",

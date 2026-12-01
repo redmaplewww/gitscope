@@ -395,3 +395,121 @@ def test_html_report_render_curated_picks_xss_safe_and_curator_pack(tmp_path: Pa
     # Ensure zero external CDN dependencies
     assert "https://cdn." not in html_text
     assert "gstatic.com" not in html_text
+
+
+def test_subtask_direct_queries_alias_and_stratified_curator_and_seeds(tmp_path: Path) -> None:
+    import asyncio
+    from gh_ref.cli import build_stratified_curator_pack, rank_snowball_seeds
+    from gh_ref.db import StateStore
+    from gh_ref.models import (
+        ConvergenceMetrics,
+        CuratedPick,
+        CuratedPicksDoc,
+        EvaluationRecord,
+        LandscapeLayer,
+        QueryMatrix,
+        RecallHit,
+        RepoRecord,
+        SubtaskSpec,
+    )
+    from gh_ref.report_html import render_battle_map_html
+
+    # 1. SubtaskSpec accepts `direct_queries` alias without dropping queries
+    st1 = SubtaskSpec.model_validate(
+        {"id": "S1", "name": "宏观 CFD", "direct_queries": ["openfoam agent", "cfd llm"]}
+    )
+    assert st1.queries == ["openfoam agent", "cfd llm"]
+
+    # 2. Seed ranking round-robins across S1 & S2 so S2 isn't starved by higher-star S1
+    evals: dict[str, EvaluationRecord] = {}
+    hits: dict[str, list[dict]] = {}
+    rmap: dict[str, RepoRecord] = {}
+    for i in range(1, 15):
+        name = f"cfd/repo-{i}"
+        evals[name] = EvaluationRecord(
+            repo_full_name=name,
+            verdict="direct_peer",
+            category="CFD/OpenFOAM",
+            mapped_subtasks=["S1"],
+            is_seed=True,
+        )
+        hits[name] = [{"channel": "gh_repo_direct", "rank": i}, {"channel": "awesome_list", "rank": i}]
+        rmap[name] = RepoRecord(repo_full_name=name, stars=5000 - i * 100)
+    for i in range(1, 8):
+        name = f"md/repo-{i}"
+        evals[name] = EvaluationRecord(
+            repo_full_name=name,
+            verdict="direct_peer",
+            category="分子动力学/LAMMPS",
+            mapped_subtasks=["S2"],
+            is_seed=True,
+        )
+        hits[name] = [{"channel": "gh_repo_direct", "rank": 5 + i}]
+        rmap[name] = RepoRecord(repo_full_name=name, stars=200 - i * 10)
+
+    seeds = rank_snowball_seeds(evals, hits, rmap, subtask_ids=["S1", "S2"])
+    # First 4 seeds must interleave S1 and S2 fairly
+    assert seeds[0].startswith("cfd/")
+    assert seeds[1].startswith("md/")
+    assert any(s.startswith("md/") for s in seeds[:4])
+
+    # 3. Stratified curator-pack guarantees S2 gets strong quota despite lower stars than S1
+    matrix = QueryMatrix(
+        goal="AI4S 自动仿真",
+        subtasks=[
+            SubtaskSpec(id="S1", name="宏观 CFD"),
+            SubtaskSpec(id="S2", name="微观 MD/DFT"),
+        ],
+    )
+    pack = build_stratified_curator_pack("s_strat", "AI4S 自动仿真", matrix, evals, hits, rmap, top=16)
+    s2_in_pack = [c for c in pack["candidates"] if "S2" in c["subtasks"]]
+    assert len(s2_in_pack) >= 5
+    assert {c["category"] for c in pack["category_summary"]} == {"CFD/OpenFOAM", "分子动力学/LAMMPS"}
+
+    # 4. Category persists cleanly in SQLite and renders in HTML Page 1 landscape_layers + category filter
+    db_path = tmp_path / "cat.db"
+
+    async def _persist() -> dict[str, EvaluationRecord]:
+        async with StateStore(db_path) as st:
+            await st.create_session("AI4S", session_id="s_cat")
+            await st.save_evaluations("s_cat", [evals["md/repo-1"]])
+            return await st.get_evaluations("s_cat")
+
+    loaded = asyncio.run(_persist())
+    assert loaded["md/repo-1"].category == "分子动力学/LAMMPS"
+
+    html_doc = render_battle_map_html(
+        session={"session_id": "s_strat", "goal_text": "AI4S 自动仿真", "round_count": 2},
+        matrix=matrix,
+        repos_map=rmap,
+        hits_grouped=hits,
+        evals=evals,
+        convergence=ConvergenceMetrics(round_num=2, new_valuable_count=1, total_valuable_count=21, marginal_gain=0.04, converged=True, reason="ok"),
+        checkouts={},
+        curated=CuratedPicksDoc(
+            title="AI4S 分层简报",
+            strategy_note="宏观与微观并重。",
+            landscape_layers=[
+                LandscapeLayer(
+                    layer_name="微观 MD/DFT",
+                    repo_count=7,
+                    summary="覆盖 LAMMPS 与 VASP。",
+                    representatives=["md/repo-1"],
+                    filter_subtask="S2",
+                    filter_category="分子动力学/LAMMPS",
+                )
+            ],
+            picks=[
+                CuratedPick(
+                    repo_full_name="md/repo-1",
+                    slot_label="微观主力",
+                    fit_reason="覆盖分子动力学自动建模。",
+                    takeaway_paths=["README.md"],
+                    caveat="需自行配置集群环境。",
+                )
+            ],
+        ),
+    )
+    assert "全局分层汇总" in html_doc
+    assert "分子动力学/LAMMPS" in html_doc
+    assert "ledger-cat" in html_doc

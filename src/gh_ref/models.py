@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 def utcnow_iso() -> str:
@@ -48,6 +48,19 @@ class SubtaskSpec(BaseModel):
     package_queries: list[str] = Field(
         default_factory=list, description="Keywords for PyPI/npm/crates.io/pkg.go.dev lookup"
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _merge_direct_queries_alias(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("direct_queries"):
+            d = dict(data)
+            merged = list(d.get("queries") or [])
+            for q in d.pop("direct_queries"):
+                if q and q not in merged:
+                    merged.append(q)
+            d["queries"] = merged
+            return d
+        return data
 
 
 class QueryMatrix(BaseModel):
@@ -117,6 +130,7 @@ class EvaluationRecord(BaseModel):
 
     repo_full_name: str
     verdict: VerdictType
+    category: str = ""
     mapped_subtasks: list[str] = Field(default_factory=list)
     target_paths: list[str] = Field(default_factory=list)
     why_hard_to_find: str = ""
@@ -208,9 +222,21 @@ class CuratedPick(BaseModel):
     caveat: str = ""
 
 
+class LandscapeLayer(BaseModel):
+    """One active stratified summary layer displayed on Page 1 above the 5-10 spotlight picks."""
+
+    layer_name: str
+    repo_count: int = 0
+    summary: str = ""
+    representatives: list[str] = Field(default_factory=list)
+    filter_subtask: str = ""
+    filter_category: str = ""
+
+
 class CuratedPicksDoc(BaseModel):
-    """Curator output powering the editorial Page 1 spotlight of the HTML report."""
+    """Curator output powering the editorial Page 1 landscape overview & spotlight picks."""
 
     title: str = ""
     strategy_note: str = ""
+    landscape_layers: list[LandscapeLayer] = Field(default_factory=list)
     picks: list[CuratedPick] = Field(default_factory=list)

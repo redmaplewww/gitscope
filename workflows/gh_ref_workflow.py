@@ -90,11 +90,15 @@ def build_schema(compact: bool) -> dict:
                             "qualified_backup",
                         ],
                     },
+                    "c": {
+                        "type": "string",
+                        "description": "简洁清晰的中文功能/领域分类标签（<=12字，同类仓保持一致命名）",
+                    },
                     "s": {"type": "array", "items": {"type": "string"}},
                     "n": {"type": "string", "description": "Core: <=15字简评; qualified_backup: 留空字符串"},
                     "seed": {"type": "boolean"},
                 },
-                "required": ["r", "v", "s", "n", "seed"],
+                "required": ["r", "v", "c", "s", "n", "seed"],
             },
         }
     return {
@@ -113,34 +117,37 @@ def build_schema(compact: bool) -> dict:
                         "qualified_backup",
                     ],
                 },
+                "category": {"type": "string"},
                 "mapped_subtasks": {"type": "array", "items": {"type": "string"}},
                 "reference_note": {"type": "string"},
                 "is_seed": {"type": "boolean"},
             },
-            "required": ["repo_full_name", "verdict", "mapped_subtasks", "reference_note", "is_seed"],
+            "required": ["repo_full_name", "verdict", "category", "mapped_subtasks", "reference_note", "is_seed"],
         },
     }
 
 
 def build_prompt(shard_path: str, kind: str, compact: bool) -> str:
     snowball_warn = (
-        "\n- Note: This shard is from 2-hop snowball expansion (many `author_stars` are unrelated coding/infra tools). "
-        "Omit clearly unrelated dev tools, BUT carefully inspect EVERY `readme_link`, `active_fork`, `user_list`, and "
-        "academic/slop/stylometry/SOUL/writing repo so zero genuine discoveries are missed!"
+        "\n- Note: This shard is from 2-hop snowball expansion (many `author_stars` are unrelated general dev tools). "
+        "Omit clearly unrelated repos, BUT carefully inspect EVERY `readme_link`, `active_fork`, `user_list`, and "
+        "niche/academic/domain repo so zero genuine discoveries are missed!"
         if kind == "snowball"
         else ""
     )
     if compact:
         out_rules = (
-            "Return ONLY qualified repos via `finish` using compact keys (`r`, `v`, `s`, `n`, `seed`):\n"
-            "- For `direct_peer` / `submodule_ref` / `cross_domain_ref` / `library_block`: write a concise <=15-char Chinese note in `n`.\n"
-            "- For `qualified_backup`: set `n` to empty string `\"\"` (the report renderer auto-fills repo description).\n"
-            "- Set `seed: true` ONLY for standout domain anchors (at most 6 per shard)."
+            "Return ONLY qualified repos via `finish` using compact keys (`r`, `v`, `c`, `s`, `n`, `seed`):\n"
+            "- `c`: Assign a clean, concise Chinese domain/function category label (<=12 chars, consistent across similar repos).\n"
+            "- `s`: List matching subtask IDs (e.g. `[\"S1\"]`, `[\"S2\",\"S4\"]`).\n"
+            "- `n`: For core verdicts (`direct_peer`/`submodule_ref`/`cross_domain_ref`/`library_block`), write a concise <=15-char Chinese note; for `qualified_backup`, set `n` to `\"\"`.\n"
+            "- `seed`: Set `true` ONLY for standout domain anchors across all subtasks (at most 6 per shard)."
         )
     else:
         out_rules = (
             "Return ONLY qualified repos via `finish` using keys "
-            "(`repo_full_name`, `verdict`, `mapped_subtasks`, `reference_note`, `is_seed`):\n"
+            "(`repo_full_name`, `verdict`, `category`, `mapped_subtasks`, `reference_note`, `is_seed`):\n"
+            "- `category`: Assign a clean, concise Chinese domain/function category label (<=12 chars).\n"
             "- Write a concise 1-sentence Chinese `reference_note`.\n"
             "- Set `is_seed: true` ONLY for standout domain anchors (at most 6 per shard)."
         )
@@ -152,14 +159,14 @@ def build_prompt(shard_path: str, kind: str, compact: bool) -> str:
         f"Immediately return your verdict array via `finish` once you have read all cards.\n\n"
         f"Target Goal: {GOAL}\n"
         f"Subtasks:\n{SUBTASKS_DESC}\n\n"
-        f"Screening Rules (HIGH RECALL, ZERO BLIND DROP):\n"
+        f"Screening Rules (RECALL FIRST — FINDING REPOS IS PRIORITY #1, ZERO BLIND DROP):\n"
         f"- NEVER drop 0-star, archived, old, 0-byte-README, or unlicensed repos if genuinely relevant!\n"
         f"- Classify EVERY relevant repo into:\n"
-        f"  - `direct_peer`: Direct full match for the goal (writing style distillation / voice profile / humanizer / style Agent Skill)\n"
-        f"  - `submodule_ref`: Directly reusable component/linter/detector/corpus/rulebook/fork enhancement\n"
-        f"  - `cross_domain_ref`: Cross-domain isomorphic inspiration (academic stylometry/style-transfer/SOUL.md/DESIGN.md/anti-slop)\n"
-        f"  - `library_block`: Underlying library or alternative stack solving the same problem\n"
-        f"  - `qualified_backup`: Borderline relevant, multi-skill hub containing relevant skills, or lightweight personal backup\n"
+        f"  - `direct_peer`: Direct end-to-end match for the target goal or a core subtask\n"
+        f"  - `submodule_ref`: Directly reusable component, plugin, benchmark, skill pack, rulebook, or active fork enhancement\n"
+        f"  - `cross_domain_ref`: Cross-domain isomorphic inspiration or adjacent architecture\n"
+        f"  - `library_block`: Underlying solver/engine/library solving the core technical sub-problem\n"
+        f"  - `qualified_backup`: Borderline relevant, awesome-list/curated hub, or lightweight personal reference\n"
         f"- Omit clearly irrelevant repos.{snowball_warn}\n\n"
         f"{out_rules}"
     )
@@ -264,18 +271,35 @@ else:
             sb_res = run_cli(sb_cmd)
             log(f"Snowball R{rnum + 1}: +{sb_res.get('new_hit_rows_inserted')} hits, newly_profiled={sb_res.get('newly_profiled_repos')}")
 
-    phase("Curate Spotlight Picks (5-10)")
+    phase("Curate Stratified Landscape & Spotlight Picks (5-10)")
     curator_pack_path = WORK_DIR / "curator_pack.json"
     picks_path = WORK_DIR / "curated_picks.json"
     run_cli([
         "report", "curator-pack", "--session", SESSION_ID,
-        "--top", "35", "--output", str(curator_pack_path), "--db", DB_PATH,
+        "--top", "44", "--output", str(curator_pack_path), "--db", DB_PATH,
     ])
     curator_schema = {
         "type": "object",
         "properties": {
             "title": {"type": "string", "description": "简短平实的简报标题（<=22字，无Emoji）"},
-            "strategy_note": {"type": "string", "description": "2-4句平实选型思路：说明为何选这几个组合而非盲目按Star排"},
+            "strategy_note": {"type": "string", "description": "2-4句平实选型思路：主动交代整体生态格局、各分层分布与为何选这几个组合"},
+            "landscape_layers": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 6,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "layer_name": {"type": "string", "description": "清晰分层名称，如 微观分子动力学与DFT / 宏观CFD流体仿真"},
+                        "repo_count": {"type": "integer", "description": "该层在全量合格池中的仓库总数（参考 subtask_summary / category_summary）"},
+                        "summary": {"type": "string", "description": "1句客观概括该层开源成熟度与主要技术路线"},
+                        "representatives": {"type": "array", "items": {"type": "string"}, "description": "2-4个代表性 owner/repo"},
+                        "filter_subtask": {"type": "string", "description": "关联子任务ID如 S1/S2，可留空"},
+                        "filter_category": {"type": "string", "description": "关联分类关键词，可留空"},
+                    },
+                    "required": ["layer_name", "repo_count", "summary", "representatives", "filter_subtask", "filter_category"],
+                },
+            },
             "picks": {
                 "type": "array",
                 "minItems": 5,
@@ -284,7 +308,7 @@ else:
                     "type": "object",
                     "properties": {
                         "repo_full_name": {"type": "string"},
-                        "slot_label": {"type": "string", "description": "定位标签，如 主干框架 · 语料蒸馏"},
+                        "slot_label": {"type": "string", "description": "定位标签，如 微观计算 · 阿贡多智能体工作流"},
                         "fit_reason": {"type": "string", "description": "1-2句直白说明为何贴合用户本次目的，禁AI套话"},
                         "takeaway_paths": {"type": "array", "items": {"type": "string"}},
                         "caveat": {"type": "string", "description": "1句真实局限或注意项（协议/语境/依赖/缺陷）"},
@@ -293,22 +317,25 @@ else:
                 },
             },
         },
-        "required": ["title", "strategy_note", "picks"],
+        "required": ["title", "strategy_note", "landscape_layers", "picks"],
     }
     curated_obj = await agent(
         prompt=(
             f"Read `{curator_pack_path}` with `read_file` once. Do NOT call `search_web`.\n\n"
-            f"You are a senior engineer writing a terse, honest repo recommendation brief for a teammate.\n"
+            f"You are a senior engineer writing a terse, honest repo selection brief for a teammate.\n"
             f"User Goal: {GOAL}\n"
             f"Subtasks:\n{SUBTASKS_DESC}\n\n"
-            f"Pick STRICTLY 5 to 10 (target 8) repositories that best complement each other for THIS specific goal "
-            f"(do NOT blindly sort by stars; include hidden/0-star/0-README gems if they fill a critical gap!).\n"
+            f"Required deliverables:\n"
+            f"1. `landscape_layers` (3-6 layers): Actively stratify and summarize ALL found repositories using `subtask_summary` and `category_summary` in the pack, "
+            f"so the reader immediately sees the full picture (how many repos exist in each layer/subdomain and top representatives) without thinking any rich area is missing!\n"
+            f"2. `picks` (STRICTLY 5 to 10, target 8): Pick the strongest complementary repositories across ALL major layers relevant to the user's goal "
+            f"(NEVER let one subdomain monopolize Page 1 unless the user only asked for one subfield; include proven high-impact labs AND hidden 0-star/0-README gems!).\n"
             f"Anti-AI-slop rules: NO emojis, NO hype words ('赋能', '一站式', '颠覆', '全方位', '深度剖析'). "
             f"Every pick MUST state a candid `caveat` (license, language scope, maintenance, or limitation). "
             f"Return via `finish`."
         ),
         schema=curator_schema,
-        role="Curate 5-10 Goal Picks",
+        role="Curate Stratified Landscape & Picks",
         type_name="research",
         model=HEAD_MODEL,
     )

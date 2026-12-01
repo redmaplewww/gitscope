@@ -218,6 +218,7 @@ def build_report_payload(
             "readme_len": rec.readme_length,
             "risk_tags": _compact_risk_tags(rec),
             "verdict": ev.verdict,
+            "category": (ev.category or "").strip(),
             "is_core": ev.verdict in CORE_VERDICTS,
             "is_seed": ev.is_seed,
             "round": ev.round_num,
@@ -311,6 +312,51 @@ def build_report_payload(
         for st in (matrix.subtasks if matrix else [])
     ]
 
+    # LLM category breakdown across all valuable repos
+    cat_counter: Counter[str] = Counter()
+    for r in repos_out:
+        if r["category"]:
+            cat_counter[r["category"]] += 1
+    categories_out = [
+        {"name": name, "count": cnt}
+        for name, cnt in sorted(cat_counter.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+
+    # Active stratified landscape layers (Curator-provided or auto-synthesized from subtasks/categories)
+    if curated_doc.landscape_layers:
+        layers_out = [ly.model_dump() for ly in curated_doc.landscape_layers]
+    else:
+        layers_out = []
+        if subtasks_out:
+            for st in subtasks_out:
+                matched = [r for r in repos_out if st["id"] in r["subtasks"]]
+                if matched:
+                    reps = [r["repo"] for r in sorted(matched, key=lambda x: (-int(x["is_core"]), -x["stars"]))[:3]]
+                    layers_out.append(
+                        {
+                            "layer_name": f"{st['id']} · {st['name']}",
+                            "repo_count": len(matched),
+                            "summary": st["description"] or f"涵盖 {len(matched)} 个相关开源仓库。",
+                            "representatives": reps,
+                            "filter_subtask": st["id"],
+                            "filter_category": "",
+                        }
+                    )
+        elif categories_out:
+            for citem in categories_out[:6]:
+                matched = [r for r in repos_out if r["category"] == citem["name"]]
+                reps = [r["repo"] for r in sorted(matched, key=lambda x: -x["stars"])[:3]]
+                layers_out.append(
+                    {
+                        "layer_name": citem["name"],
+                        "repo_count": citem["count"],
+                        "summary": f"LLM 自动归类共 {citem['count']} 仓。",
+                        "representatives": reps,
+                        "filter_subtask": "",
+                        "filter_category": citem["name"],
+                    }
+                )
+
     return {
         "meta": {
             "session_id": sid,
@@ -330,8 +376,10 @@ def build_report_payload(
             "total_backup": len(backup_evals),
         },
         "strategy_note": curated_doc.strategy_note,
+        "landscape_layers": layers_out,
         "picks": picks_out,
         "subtasks": subtasks_out,
+        "categories": categories_out,
         "repos": repos_out,
         "channels": channel_audit,
     }
@@ -478,6 +526,81 @@ _HTML_TEMPLATE = r"""<!doctype html>
     margin: 0;
     color: var(--ink);
     font-size: 14.5px;
+  }
+
+  /* Page 1 Active Stratified Landscape Table */
+  .landscape-sec {
+    margin-bottom: 30px;
+  }
+  .landscape-heading {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    margin: 0 0 8px;
+  }
+  .landscape-heading h2 {
+    margin: 0;
+    font-size: 13px;
+    font-family: var(--font-mono);
+    font-weight: 600;
+    color: var(--ink-2);
+    letter-spacing: 0.03em;
+  }
+  .landscape-table {
+    width: 100%;
+    border-collapse: collapse;
+    border-top: 1px solid var(--border-strong);
+    font-size: 13.5px;
+  }
+  .landscape-table td {
+    padding: 9px 8px 9px 0;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  .landscape-name {
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+    padding-right: 12px;
+  }
+  .landscape-cnt {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--accent);
+    white-space: nowrap;
+    padding-right: 12px;
+  }
+  .landscape-desc {
+    color: var(--ink-2);
+  }
+  .landscape-reps {
+    display: block;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--ink-3);
+    margin-top: 2px;
+  }
+  .landscape-jump {
+    background: none;
+    border: none;
+    padding: 0;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: var(--accent);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .landscape-jump:hover { text-decoration: underline; }
+  .cat-chip {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 2px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--ink-2);
+    margin-top: 3px;
   }
 
   .pick-list {
@@ -920,6 +1043,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
     q: "",
     tier: "all",
     role: "all",
+    category: "all",
     sort: "default",
     onlyLowStar: false,
     onlyZeroReadme: false,
@@ -1013,6 +1137,30 @@ _HTML_TEMPLATE = r"""<!doctype html>
         esc(DATA.strategy_note) + "</p></section>"
       : "";
 
+    let landscapeHtml = "";
+    if (DATA.landscape_layers && DATA.landscape_layers.length) {
+      const lRows = DATA.landscape_layers.map((ly, idx) => {
+        const repsStr = (ly.representatives && ly.representatives.length)
+          ? "代表：" + ly.representatives.join(" · ")
+          : "";
+        return (
+          '<tr>' +
+            '<td class="landscape-name">' + esc(ly.layer_name) + '</td>' +
+            '<td class="landscape-cnt">' + esc(ly.repo_count) + ' 仓</td>' +
+            '<td class="landscape-desc">' + esc(ly.summary) +
+              (repsStr ? '<span class="landscape-reps">' + esc(repsStr) + '</span>' : '') +
+            '</td>' +
+            '<td style="text-align:right"><button class="landscape-jump" data-lidx="' + idx + '">查看 →</button></td>' +
+          '</tr>'
+        );
+      }).join("");
+      landscapeHtml =
+        '<section class="landscape-sec">' +
+          '<div class="landscape-heading"><h2>全局分层汇总（共 ' + DATA.repos.length + ' 仓 · 点击直达对应分层）</h2></div>' +
+          '<table class="landscape-table"><tbody>' + lRows + '</tbody></table>' +
+        '</section>';
+    }
+
     const itemsHtml = DATA.picks.map(p => {
       const checked = state.selected.has(p.repo) ? "checked" : "";
       const metaParts = [
@@ -1063,8 +1211,30 @@ _HTML_TEMPLATE = r"""<!doctype html>
       '</div>';
 
     const root = document.getElementById("view-root");
-    root.innerHTML = strategyHtml + '<section class="pick-list">' + itemsHtml + '</section>' + footerHtml;
+    root.innerHTML =
+      strategyHtml +
+      landscapeHtml +
+      '<div class="landscape-heading" style="margin-bottom:4px"><h2>目标精选推荐（' + DATA.picks.length + ' 仓）</h2></div>' +
+      '<section class="pick-list">' + itemsHtml + '</section>' +
+      footerHtml;
     bindCheckboxes(root);
+    root.querySelectorAll(".landscape-jump").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const ly = DATA.landscape_layers[Number(btn.dataset.lidx)];
+        if (!ly) return;
+        if (ly.filter_category) {
+          state.category = ly.filter_category;
+          state.q = "";
+          state.tier = "all";
+          switchTab("all");
+        } else if (ly.filter_subtask) {
+          state.subtaskFilter = ly.filter_subtask;
+          switchTab("subtasks");
+        } else {
+          switchTab("all");
+        }
+      });
+    });
     document.getElementById("go-subtasks").addEventListener("click", () => switchTab("subtasks"));
     document.getElementById("go-all").addEventListener("click", () => switchTab("all"));
   }
@@ -1083,7 +1253,9 @@ _HTML_TEMPLATE = r"""<!doctype html>
             (r.risk_tags && r.risk_tags.length ? '<div style="margin-top:4px">' + renderRiskTags(r.risk_tags) + '</div>' : '') +
           '</td>' +
           '<td class="td-role">' + esc(ROLE_TEXT[r.verdict] || r.verdict) +
-            '<span class="sub-meta">' + esc(stTags) + '</span></td>' +
+            '<span class="sub-meta">' + esc(stTags) + '</span>' +
+            (r.category ? '<span class="cat-chip">' + esc(r.category) + '</span>' : '') +
+          '</td>' +
           '<td class="td-meta">★' + fmtStars(r.stars) +
             '<span class="sub-meta">' + esc([r.lang || "—", r.license, r.pushed].filter(Boolean).join(" · ")) + '</span></td>' +
           '<td class="td-note">' + esc(r.note || r.desc) +
@@ -1161,13 +1333,14 @@ _HTML_TEMPLATE = r"""<!doctype html>
       if (state.tier === "core" && !r.is_core) return false;
       if (state.tier === "backup" && r.is_core) return false;
       if (state.role !== "all" && r.verdict !== state.role) return false;
+      if (state.category !== "all" && r.category !== state.category) return false;
       if (state.onlyLowStar && r.stars >= 50) return false;
       if (state.onlyZeroReadme && r.readme_len >= 200) return false;
       if (state.onlySnowball && !r.from_snowball) return false;
       if (state.hideNoLicense && !r.has_license) return false;
       if (q) {
         const hay = (
-          r.repo + " " + r.note + " " + r.desc + " " +
+          r.repo + " " + (r.category || "") + " " + r.note + " " + r.desc + " " +
           (r.topics || []).join(" ") + " " + (r.channels || []).join(" ") + " " +
           (r.paths || []).join(" ")
         ).toLowerCase();
@@ -1188,9 +1361,18 @@ _HTML_TEMPLATE = r"""<!doctype html>
 
   function renderLedgerView() {
     const root = document.getElementById("view-root");
+    const catOpts = (DATA.categories || []).map(c =>
+      '<option value="' + esc(c.name) + '"' + (state.category === c.name ? " selected" : "") + '>' +
+      esc(c.name) + ' (' + c.count + ')</option>'
+    ).join("");
+    const catSelectHtml = (DATA.categories && DATA.categories.length)
+      ? '<select id="ledger-cat" class="select-ctrl"><option value="all"' +
+        (state.category === "all" ? " selected" : "") + '>全部 LLM 分类</option>' + catOpts + '</select>'
+      : '';
     root.innerHTML =
       '<div class="toolbar">' +
-        '<input id="ledger-search" class="search-input" type="search" placeholder="按仓库名、功能描述、路径、通道搜索…（快捷键 /）" value="' + esc(state.q) + '" />' +
+        '<input id="ledger-search" class="search-input" type="search" placeholder="按仓库名、分类、功能描述、路径、通道搜索…（快捷键 /）" value="' + esc(state.q) + '" />' +
+        catSelectHtml +
         '<select id="ledger-tier" class="select-ctrl">' +
           '<option value="all"' + (state.tier === "all" ? " selected" : "") + '>全部等级 (' + DATA.repos.length + ')</option>' +
           '<option value="core"' + (state.tier === "core" ? " selected" : "") + '>核心精选 (' + DATA.meta.total_core + ')</option>' +
@@ -1246,6 +1428,8 @@ _HTML_TEMPLATE = r"""<!doctype html>
     };
 
     document.getElementById("ledger-search").addEventListener("input", e => { state.q = e.target.value; state.ledgerLimit = 100; updateTable(); });
+    const catSel = document.getElementById("ledger-cat");
+    if (catSel) catSel.addEventListener("change", e => { state.category = e.target.value; state.ledgerLimit = 100; updateTable(); });
     document.getElementById("ledger-tier").addEventListener("change", e => { state.tier = e.target.value; state.ledgerLimit = 100; updateTable(); });
     document.getElementById("ledger-role").addEventListener("change", e => { state.role = e.target.value; state.ledgerLimit = 100; updateTable(); });
     document.getElementById("ledger-sort").addEventListener("change", e => { state.sort = e.target.value; updateTable(); });
