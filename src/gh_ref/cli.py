@@ -952,6 +952,38 @@ def cmd_report_render(
     _emit_json(asyncio.run(_run()))
 
 
+@report_app.command("serve")
+def cmd_report_serve(
+    directory: Path = typer.Option(Path("."), "--dir", "-d", help="Directory containing rendered HTML reports"),
+    port: int = typer.Option(18923, "--port", "-p", help="Local HTTP port"),
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host (default 127.0.0.1)"),
+) -> None:
+    """Serve rendered HTML reports locally with Cache-Control: no-store so edits always appear immediately."""
+    import functools
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+    target_dir = directory.resolve()
+    if not target_dir.exists():
+        raise typer.BadParameter(f"Directory not found: {target_dir}")
+
+    class _NoCacheHandler(SimpleHTTPRequestHandler):
+        def end_headers(self) -> None:
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Expires", "0")
+            super().end_headers()
+
+    handler = functools.partial(_NoCacheHandler, directory=str(target_dir))
+    server = ThreadingHTTPServer((host, port), handler)
+    typer.echo(f"Serving {target_dir} at http://{host}:{port}/ (no-cache enabled)", err=False)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
 @app.command("pursue")
 def cmd_pursue(
     session: str = typer.Option(..., "--session", "-s", help="Session ID"),
