@@ -101,7 +101,7 @@ Repeat while `convergence.converged == false` (do NOT stop prematurely at Round 
    ```bash
    gitscope report render --session <sid> --format both --picks .gh-ref/curated_picks.json --output reference_report.html
    ```
-   - **Page 1 (`精选推荐`)** shows: Strategy Note → **Active Stratified Landscape Table (`全局分层汇总`, click any row to jump directly into that layer)** → **5–10 Goal-Aligned Spotlight Picks**; **all remaining qualified repos (zero blind drop)** live in hash-routed sub-pages (`#/subtasks`, `#/all` with LLM `category` dropdown + instant filtering + sparse-checkout command generator dock, `#/audit`).
+   - **Page 1 (`精选推荐`)** shows: Strategy Note → **Active Stratified Landscape Table (`全局分层汇总`, click any row to jump directly into that layer)** → **Multi-Dimensional Curated Recommendations (`多维度精选推荐`)** switching seamlessly across **5 transparent recommendation lenses** (`目标综合` LLM Curator + `成熟可落地` + `冷门黑马` anti-star-bias + `前沿活跃` + `可拆解积木`, plus optional custom `extra_lenses`), with explicit algorithm criteria (`推荐口径`) and cross-lens consensus badges (`跨维度共识` / `本维度独有发现`). **All remaining qualified repos (zero blind drop)** live in hash-routed sub-pages (`#/subtasks`, `#/all` with LLM `category` dropdown + instant filtering + sparse-checkout command generator dock, `#/audit`).
    - **HTML Delivery Rule**: Always ensure the user can click to open the rendered interactive page directly (local HTTP preview link or Artifact preview) AND keep the self-contained offline `.html` in the user-visible workspace path.
 5. In your final chat reply, **proactively stratify and summarize** what was found across every major layer/category (with exact counts), highlight the 5–10 goal-aligned recommendations, and give the clickable HTML link.
 

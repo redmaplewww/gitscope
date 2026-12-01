@@ -513,3 +513,142 @@ def test_subtask_direct_queries_alias_and_stratified_curator_and_seeds(tmp_path:
     assert "全局分层汇总" in html_doc
     assert "分子动力学/LAMMPS" in html_doc
     assert "ledger-cat" in html_doc
+
+
+def test_multi_lens_curated_recommendations_and_consensus() -> None:
+    from gh_ref.models import (
+        ConvergenceMetrics,
+        CuratedPick,
+        CuratedPicksDoc,
+        EvaluationRecord,
+        PickLens,
+        QueryMatrix,
+        RepoRecord,
+        SubtaskSpec,
+    )
+    from gh_ref.report_html import build_report_payload, render_battle_map_html
+
+    matrix = QueryMatrix(
+        goal="AI4S 多维度选型",
+        subtasks=[
+            SubtaskSpec(id="S1", name="宏观仿真"),
+            SubtaskSpec(id="S2", name="微观仿真"),
+            SubtaskSpec(id="S3", name="通用工具与评测"),
+        ],
+    )
+
+    specs = [
+        # (name, stars, lic, pushed, readme_len, archived, verdict, cat, subtasks, channels, is_seed, paths)
+        ("lab/cfd-mature", 4200, "MIT", "2026-03-10", 5000, False, "direct_peer", "CFD仿真", ["S1"], ["gh_repo_direct", "gh_code_fingerprint"], True, ["src/agent.py", "cases/"]),
+        ("lab/md-mature", 1800, "Apache-2.0", "2026-02-20", 4000, False, "direct_peer", "分子动力学", ["S2"], ["gh_repo_direct", "gh_readme_awesome"], True, ["md/runner.py", "examples/"]),
+        ("lab/dft-lib", 6500, "MIT", "2026-04-01", 8000, False, "library_block", "量子化学", ["S2"], ["gh_repo_direct"], False, ["core/vasp.py", "io/"]),
+        ("lab/bench-suite", 900, "BSD-3-Clause", "2026-04-02", 3200, False, "submodule_ref", "仿真评测", ["S3"], ["gh_repo_direct", "snowball_readme"], False, ["benchmarks/", "eval.py"]),
+        ("gem/md-agent-zero", 18, "MIT", "2026-04-05", 1500, False, "direct_peer", "分子动力学", ["S2"], ["snowball_readme", "gh_code_fingerprint", "gh_repo_direct"], True, ["lammps_mcp.py", "prompts/"]),
+        ("gem/cfd-hidden", 42, "Apache-2.0", "2026-03-28", 1200, False, "submodule_ref", "CFD仿真", ["S1"], ["snowball_contributors", "gh_repo_direct"], False, ["foam_tools/", "mesh.py"]),
+        ("gem/cad-bridge", 65, "MIT", "2026-04-04", 2100, False, "cross_domain_ref", "前处理MCP", ["S3"], ["snowball_forks", "gh_code_fingerprint"], False, ["mcp_server.py", "cad/"]),
+        ("gem/dft-skill", 12, "MIT", "2026-04-06", 900, False, "submodule_ref", "量子化学", ["S2"], ["snowball_readme", "gh_code_fingerprint"], False, ["SKILL.md", "scripts/"]),
+        ("old/archived-giant", 9500, "MIT", "2021-01-01", 9000, True, "direct_peer", "CFD仿真", ["S1"], ["gh_repo_direct"], False, ["src/"]),
+        ("nol/unlicensed-tiny", 350, None, "2025-11-01", 80, False, "direct_peer", "CFD仿真", ["S1"], ["gh_repo_direct"], False, ["main.py"]),
+    ]
+
+    rmap: dict[str, RepoRecord] = {}
+    hits: dict[str, list[dict[str, object]]] = {}
+    evals: dict[str, EvaluationRecord] = {}
+    for name, stars, lic, pushed, rlen, arch, verdict, cat, subs, chs, is_seed, paths in specs:
+        rl = name.lower()
+        rmap[rl] = RepoRecord(
+            repo_full_name=name,
+            stars=stars,
+            license_spdx=lic,
+            pushed_at=pushed,
+            readme_length=rlen,
+            archived=arch,
+            primary_lang="Python",
+            description=f"{cat} demo repo {name}",
+            root_entries=paths,
+        )
+        hits[rl] = [{"channel": ch, "rank": 1, "query_or_seed": "q"} for ch in chs]
+        evals[rl] = EvaluationRecord(
+            repo_full_name=name,
+            verdict=verdict,
+            category=cat,
+            mapped_subtasks=subs,
+            target_paths=paths,
+            reference_note=f"{cat} 核心参考实现",
+            is_seed=is_seed,
+            round_num=2,
+        )
+
+    curated = CuratedPicksDoc(
+        title="AI4S 多维度精选测试",
+        strategy_note="测试多算法视角。",
+        picks=[
+            CuratedPick(repo_full_name="lab/cfd-mature", slot_label="宏观主力", fit_reason="成熟 CFD Agent", takeaway_paths=["src/agent.py"], caveat="依赖 OpenFOAM"),
+            CuratedPick(repo_full_name="gem/md-agent-zero", slot_label="微观黑马", fit_reason="LAMMPS 自动仿真", takeaway_paths=["lammps_mcp.py"], caveat="社区早期"),
+        ],
+        extra_lenses=[
+            PickLens(
+                id="micro_only",
+                label="微观专项",
+                algorithm_tag="LLM 微观定制",
+                rationale="仅聚焦分子动力学与量子化学。",
+                picks=[
+                    CuratedPick(repo_full_name="gem/md-agent-zero", slot_label="MD 专项", fit_reason="直连 LAMMPS", takeaway_paths=["lammps_mcp.py"], caveat="小众仓"),
+                    CuratedPick(repo_full_name="gem/dft-skill", slot_label="DFT 技能", fit_reason="VASP/QE 技能包", takeaway_paths=["SKILL.md"], caveat="偏科研脚本"),
+                ],
+            )
+        ],
+    )
+
+    conv = ConvergenceMetrics(round_num=2, new_valuable_count=1, total_valuable_count=10, marginal_gain=0.04, converged=True, reason="ok")
+    payload = build_report_payload(
+        session={"session_id": "s_lens", "goal_text": "AI4S", "round_count": 2},
+        matrix=matrix,
+        repos_map=rmap,
+        hits_grouped=hits,
+        evals=evals,
+        convergence=conv,
+        checkouts={},
+        curated=curated,
+    )
+
+    lens_map = {ly["id"]: ly for ly in payload["pick_lenses"]}
+    assert set(lens_map.keys()) == {"goal", "production", "gems", "recent", "modular", "micro_only"}
+
+    # Production lens must exclude archived giant and unlicensed tiny README repo
+    prod_repos = {p["repo"] for p in lens_map["production"]["picks"]}
+    assert "old/archived-giant" not in prod_repos
+    assert "nol/unlicensed-tiny" not in prod_repos
+    assert "lab/cfd-mature" in prod_repos
+
+    # Hidden gems lens must focus on <150 star non-archived repos
+    gem_repos = [p["repo"] for p in lens_map["gems"]["picks"]]
+    assert all(rmap[r.lower()].stars < 150 for r in gem_repos)
+    assert "gem/md-agent-zero" in gem_repos
+    assert "lab/cfd-mature" not in gem_repos
+
+    # Modular lens must prioritize submodule/cross-domain/library roles
+    mod_verdicts = {p["verdict"] for p in lens_map["modular"]["picks"]}
+    assert mod_verdicts.issubset({"submodule_ref", "cross_domain_ref", "library_block"})
+    assert "gem/cad-bridge" in {p["repo"] for p in lens_map["modular"]["picks"]}
+
+    # Cross-lens consensus must mark repos surfaced by multiple lenses
+    md_goal_pick = next(p for p in lens_map["goal"]["picks"] if p["repo"] == "gem/md-agent-zero")
+    assert len(md_goal_pick["matched_lenses"]) >= 3
+    assert payload["unique_curated_count"] >= 6
+
+    html_doc = render_battle_map_html(
+        session={"session_id": "s_lens", "goal_text": "AI4S", "round_count": 2},
+        matrix=matrix,
+        repos_map=rmap,
+        hits_grouped=hits,
+        evals=evals,
+        convergence=conv,
+        checkouts={},
+        curated=curated,
+    )
+    assert "多维度精选推荐" in html_doc
+    assert "lens-btn" in html_doc
+    assert "lens-meta-bar" in html_doc
+    assert "冷门黑马" in html_doc
+    assert "微观专项" in html_doc

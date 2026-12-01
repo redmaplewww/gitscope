@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 from collections import Counter
 from datetime import datetime
 from typing import Any
@@ -22,6 +23,7 @@ from gh_ref.models import (
     CuratedPick,
     CuratedPicksDoc,
     EvaluationRecord,
+    PickLens,
     QueryMatrix,
     RepoRecord,
 )
@@ -160,6 +162,432 @@ def _auto_curate_picks(
     )
 
 
+_ROLE_LABELS_ZH = {
+    "direct_peer": "直接对标",
+    "submodule_ref": "局部模块",
+    "cross_domain_ref": "跨界同构",
+    "library_block": "底层积木",
+    "qualified_backup": "长尾备查",
+}
+
+
+def _parse_ym_months(ym: str) -> int | None:
+    if not ym or len(ym) < 7 or "-" not in ym:
+        return None
+    try:
+        y_s, m_s = ym[:7].split("-", 1)
+        return int(y_s) * 12 + int(m_s)
+    except ValueError:
+        return None
+
+
+def _default_caveat_from_item(item: dict[str, Any]) -> str:
+    caveats: list[str] = []
+    lic = str(item.get("license") or "")
+    if not item.get("has_license"):
+        caveats.append("未声明明确开源协议，仅建议借鉴架构与思路")
+    elif any(g in lic.upper() for g in ("AGPL", "GPL")):
+        caveats.append(f"采用 {lic} 传染性协议，商用集成前请核查边界")
+    if int(item.get("readme_len", 0)) < 200:
+        caveats.append("README 极简或缺失，需直接阅读源码与配置")
+    if "已归档" in (item.get("risk_tags") or []):
+        caveats.append("仓库已归档停止维护，注意依赖老化")
+    return "；".join(caveats) if caveats else "建议结合自身技术栈评估依赖与边界后按需复用。"
+
+
+def _select_diverse(
+    scored: list[tuple[float, dict[str, Any]]],
+    target_count: int = 8,
+    max_per_bucket: int = 2,
+) -> list[dict[str, Any]]:
+    """Select top-N items while capping any single LLM category/subtask to prevent domination."""
+    chosen: list[dict[str, Any]] = []
+    chosen_keys: set[str] = set()
+    bucket_counts: Counter[str] = Counter()
+
+    def _bucket(item: dict[str, Any]) -> str:
+        if item.get("category"):
+            return str(item["category"])
+        subs = item.get("subtasks") or []
+        if subs:
+            return str(subs[0])
+        return str(item.get("verdict") or "other")
+
+    for _, item in scored:
+        if len(chosen) >= target_count:
+            break
+        rl = item["repo"].lower()
+        if rl in chosen_keys:
+            continue
+        b = _bucket(item)
+        if bucket_counts[b] >= max_per_bucket:
+            continue
+        chosen.append(item)
+        chosen_keys.add(rl)
+        bucket_counts[b] += 1
+
+    # Fallback pass if diversity cap left slots unfilled (e.g., narrow single-category query)
+    for _, item in scored:
+        if len(chosen) >= target_count:
+            break
+        rl = item["repo"].lower()
+        if rl in chosen_keys:
+            continue
+        chosen.append(item)
+        chosen_keys.add(rl)
+
+    return chosen
+
+
+def _enrich_pick_dict(
+    idx: int,
+    base: dict[str, Any],
+    *,
+    slot_label: str,
+    fit_reason: str,
+    takeaway_paths: list[str],
+    caveat: str,
+    rank_signal: str = "",
+) -> dict[str, Any]:
+    return {
+        "index": idx,
+        "repo": base["repo"],
+        "url": base["url"],
+        "slot_label": slot_label or "推荐参考",
+        "fit_reason": fit_reason or base.get("note") or base.get("desc") or "与本次检索目标高度相关。",
+        "takeaway_paths": takeaway_paths or base.get("paths") or [],
+        "caveat": caveat or _default_caveat_from_item(base),
+        "rank_signal": rank_signal,
+        "category": base.get("category", ""),
+        "stars": base["stars"],
+        "lang": base["lang"],
+        "license": base["license"],
+        "pushed": base["pushed"],
+        "risk_tags": base["risk_tags"],
+        "channels": base["channels"],
+        "verdict": base["verdict"],
+        "subtasks": base["subtasks"],
+        "matched_lenses": [],
+    }
+
+
+def _build_multi_lens_picks(
+    curated_doc: CuratedPicksDoc,
+    has_explicit_curator: bool,
+    repos_out: list[dict[str, Any]],
+    repos_index: dict[str, dict[str, Any]],
+    repos_map: dict[str, RepoRecord],
+    hits_grouped: dict[str, list[dict[str, Any]]],
+    primary_picks_out: list[dict[str, Any]],
+    target_count: int = 8,
+) -> list[dict[str, Any]]:
+    """Build multi-dimensional recommendation lenses (LLM Goal + 4 orthogonal deterministic algorithms + optional custom lenses)."""
+    curated_prose_by_repo: dict[str, dict[str, Any]] = {
+        p["repo"].lower(): p for p in primary_picks_out
+    }
+
+    # Reference month anchor = max pushed month across corpus (immune to host clock drift / snapshots)
+    parsed_months = [m for r in repos_out if (m := _parse_ym_months(r.get("pushed", ""))) is not None]
+    ref_month = max(parsed_months) if parsed_months else (datetime.now().year * 12 + datetime.now().month)
+
+    def _months_ago(item: dict[str, Any]) -> int:
+        m = _parse_ym_months(item.get("pushed", ""))
+        if m is None:
+            return 36
+        return max(0, ref_month - m)
+
+    def _is_archived(item: dict[str, Any]) -> bool:
+        return "已归档" in (item.get("risk_tags") or [])
+
+    def _lic_weight(item: dict[str, Any]) -> float:
+        if not item.get("has_license"):
+            return 0.55
+        lic = str(item.get("license") or "").upper()
+        if any(p in lic for p in ("MIT", "APACHE", "BSD", "ISC", "MPL", "UNLICENSE")):
+            return 1.18
+        if any(g in lic for g in ("AGPL", "GPL")):
+            return 0.88
+        return 1.0
+
+    def _materialize_lens_picks(
+        selected_items: list[dict[str, Any]],
+        slot_fn: Any,
+        signal_fn: Any,
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for idx, item in enumerate(selected_items[:10], start=1):
+            rl = item["repo"].lower()
+            cur = curated_prose_by_repo.get(rl)
+            out.append(
+                _enrich_pick_dict(
+                    idx,
+                    item,
+                    slot_label=slot_fn(item),
+                    fit_reason=(cur["fit_reason"] if cur else "") or item.get("note") or item.get("desc") or "",
+                    takeaway_paths=(cur["takeaway_paths"] if cur else []) or item.get("paths") or [],
+                    caveat=(cur["caveat"] if cur else "") or _default_caveat_from_item(item),
+                    rank_signal=signal_fn(item),
+                )
+            )
+        return out
+
+    lenses: list[dict[str, Any]] = []
+
+    # Lens 1: Goal-Aligned Primary Picks (LLM Curator or Auto-Curated)
+    for p in primary_picks_out:
+        if not p.get("rank_signal"):
+            st_str = "/".join(p.get("subtasks", [])[:2])
+            p["rank_signal"] = (f"{st_str} · " if st_str else "") + _ROLE_LABELS_ZH.get(p.get("verdict", ""), "核心推荐")
+    lenses.append(
+        {
+            "id": "goal",
+            "label": "目标综合",
+            "algorithm_tag": "LLM 目标分层策展" if has_explicit_curator else "自动目标均衡精选",
+            "rationale": "结合本次检索目标与全局分层，跨主要赛道均衡挑选首选样本，先看懂完整版图。",
+            "picks": primary_picks_out,
+        }
+    )
+
+    core_pool = [r for r in repos_out if r.get("is_core")]
+    base_pool = core_pool if len(core_pool) >= 4 else repos_out
+
+    # Lens 2: Production & Reproducible (成熟可落地)
+    prod_candidates = [
+        r
+        for r in base_pool
+        if r.get("has_license")
+        and not _is_archived(r)
+        and int(r.get("readme_len", 0)) >= 400
+        and int(r.get("stars", 0)) >= 15
+    ]
+    if len(prod_candidates) < 4:
+        prod_candidates = [r for r in base_pool if r.get("has_license") and not _is_archived(r)] or base_pool
+
+    prod_scored: list[tuple[float, dict[str, Any]]] = []
+    for r in prod_candidates:
+        ma = _months_ago(r)
+        rec_w = 1.25 if ma <= 6 else (1.15 if ma <= 12 else (1.0 if ma <= 24 else 0.78))
+        role_w = 1.15 if r["verdict"] in ("direct_peer", "library_block") else 1.0
+        sc = (
+            math.log10(max(0, int(r["stars"])) + 10)
+            * _lic_weight(r)
+            * rec_w
+            * role_w
+            * (1.0 + 1.8 * float(r.get("rrf", 0.0)))
+        )
+        prod_scored.append((sc, r))
+    prod_scored.sort(key=lambda x: (-x[0], -x[1]["stars"], x[1]["repo"].lower()))
+    prod_selected = _select_diverse(prod_scored, target_count=target_count, max_per_bucket=2)
+    if prod_selected:
+        lenses.append(
+            {
+                "id": "production",
+                "label": "成熟可落地",
+                "algorithm_tag": "明确协议 · 非归档 · 完整文档 · 星标与活跃度加权 · 跨类限额",
+                "rationale": "优先筛选协议清晰、文档完整、仍在维护的成熟项目，限制单一分类席位防垄断，适合直接复现或工程集成。",
+                "picks": _materialize_lens_picks(
+                    prod_selected,
+                    slot_fn=lambda r: f"{r['category'] or _ROLE_LABELS_ZH.get(r['verdict'], '成熟参考')} · 成熟可落地",
+                    signal_fn=lambda r: f"{r['license']} · ★{r['stars']:,} · 更新 {r['pushed'] or '未知'}",
+                ),
+            }
+        )
+
+    # Lens 3: Hidden Gems / Anti-Star-Bias (冷门黑马)
+    gem_candidates = [
+        r for r in base_pool if int(r.get("stars", 0)) < 150 and not _is_archived(r)
+    ]
+    if len(gem_candidates) < 4:
+        gem_candidates = [r for r in base_pool if int(r.get("stars", 0)) < 350 and not _is_archived(r)]
+    if len(gem_candidates) < 3 and len(base_pool) >= 3:
+        by_star = sorted(base_pool, key=lambda r: int(r.get("stars", 0)))
+        gem_candidates = by_star[: max(4, len(by_star) // 2)]
+
+    gem_scored: list[tuple[float, dict[str, Any]]] = []
+    for r in gem_candidates:
+        ma = _months_ago(r)
+        rec_w = 1.25 if ma <= 12 else (1.05 if ma <= 24 else 0.85)
+        snow_w = 1.38 if r.get("from_snowball") else 1.0
+        ch_w = 1.0 + 0.28 * min(len(r.get("channels") or []), 4)
+        role_w = {
+            "direct_peer": 1.35,
+            "submodule_ref": 1.25,
+            "cross_domain_ref": 1.15,
+            "library_block": 0.95,
+        }.get(r["verdict"], 0.8)
+        low_star_boost = 1.15 if int(r["stars"]) < 60 else 1.0
+        sc = (float(r.get("rrf", 0.0)) + 0.015) * snow_w * ch_w * role_w * rec_w * low_star_boost
+        gem_scored.append((sc, r))
+    gem_scored.sort(key=lambda x: (-x[0], x[1]["stars"], x[1]["repo"].lower()))
+    gem_selected = _select_diverse(gem_scored, target_count=target_count, max_per_bucket=2)
+    if gem_selected:
+        lenses.append(
+            {
+                "id": "gems",
+                "label": "冷门黑马",
+                "algorithm_tag": "反星标偏差 (<150★) · 多通道 RRF · 二跳雪球加成 · 跨类限额",
+                "rationale": "刻意屏蔽高星头部光环，专挑星标不高但多通道命中或由二跳雪球网络挖出的硬核新锐项目，补齐星标榜盲区。",
+                "picks": _materialize_lens_picks(
+                    gem_selected,
+                    slot_fn=lambda r: f"{r['category'] or _ROLE_LABELS_ZH.get(r['verdict'], '冷门参考')} · 低星黑马",
+                    signal_fn=lambda r: (
+                        f"★{r['stars']} · "
+                        + ("二跳雪球 · " if r.get("from_snowball") else "")
+                        + f"{len(r.get('channels') or [])}通道 · RRF {r['rrf']:.3f}"
+                    ),
+                ),
+            }
+        )
+
+    # Lens 4: Frontier Active / Recent Innovators (前沿活跃)
+    recent_candidates = [r for r in base_pool if r.get("pushed") and not _is_archived(r)]
+    if len(recent_candidates) < 4:
+        recent_candidates = [r for r in base_pool if not _is_archived(r)] or base_pool
+
+    recent_scored: list[tuple[float, dict[str, Any]]] = []
+    for r in recent_candidates:
+        ma = _months_ago(r)
+        rec_exp = math.exp(-ma / 8.0)
+        role_w = {
+            "direct_peer": 1.38,
+            "submodule_ref": 1.22,
+            "cross_domain_ref": 1.12,
+            "library_block": 0.82,
+        }.get(r["verdict"], 0.75)
+        seed_w = 1.15 if r.get("is_seed") else 1.0
+        sc = (
+            rec_exp
+            * (1.0 + 2.4 * float(r.get("rrf", 0.0)))
+            * role_w
+            * seed_w
+            * (1.0 + 0.12 * math.log10(max(0, int(r["stars"])) + 10))
+        )
+        recent_scored.append((sc, r))
+    recent_scored.sort(key=lambda x: (-x[0], str(x[1].get("pushed", "")), -x[1]["stars"]))
+    recent_selected = _select_diverse(recent_scored, target_count=target_count, max_per_bucket=2)
+    if recent_selected:
+        lenses.append(
+            {
+                "id": "recent",
+                "label": "前沿活跃",
+                "algorithm_tag": "近 6–12 月高频迭代 · 直接对标/模块权重 · 剔除停更仓",
+                "rationale": "按近期提交活跃度与新锐架构相关度排序，过滤停更老项目，聚焦当前仍在快速演进的最新方案。",
+                "picks": _materialize_lens_picks(
+                    recent_selected,
+                    slot_fn=lambda r: f"{r['category'] or _ROLE_LABELS_ZH.get(r['verdict'], '前沿参考')} · 近期活跃",
+                    signal_fn=lambda r: f"最近推送 {r['pushed'] or '未知'} · {_ROLE_LABELS_ZH.get(r['verdict'], '核心')} · ★{r['stars']:,}",
+                ),
+            }
+        )
+
+    # Lens 5: Modular Building Blocks & Cross-Domain Refs (可拆解积木)
+    mod_candidates = [
+        r for r in repos_out if r.get("verdict") in ("submodule_ref", "cross_domain_ref", "library_block")
+    ]
+    if len(mod_candidates) < 4:
+        mod_candidates = [r for r in base_pool if len(r.get("paths") or []) >= 2] or base_pool
+
+    mod_scored: list[tuple[float, dict[str, Any]]] = []
+    for r in mod_candidates:
+        role_w = {
+            "submodule_ref": 1.42,
+            "cross_domain_ref": 1.32,
+            "library_block": 1.12,
+        }.get(r["verdict"], 0.85)
+        path_w = 1.25 if len(r.get("paths") or []) >= 2 else 0.92
+        lic_w = 1.1 if r.get("has_license") else 0.88
+        sc = (
+            role_w
+            * path_w
+            * lic_w
+            * (1.0 + 2.0 * float(r.get("rrf", 0.0)))
+            * (1.0 + 0.22 * math.log10(max(0, int(r["stars"])) + 10))
+        )
+        mod_scored.append((sc, r))
+    mod_scored.sort(key=lambda x: (-x[0], -x[1]["stars"], x[1]["repo"].lower()))
+    mod_selected = _select_diverse(mod_scored, target_count=target_count, max_per_bucket=2)
+    if mod_selected:
+        lenses.append(
+            {
+                "id": "modular",
+                "label": "可拆解积木",
+                "algorithm_tag": "局部模块 / 跨界同构 / 底层组件 · 清晰可检出路径",
+                "rationale": "面向不想照搬整套大框架、只想借用单个插件、MCP 桥接、评测集或底层引擎的二次开发场景。",
+                "picks": _materialize_lens_picks(
+                    mod_selected,
+                    slot_fn=lambda r: f"{r['category'] or '组件参考'} · {_ROLE_LABELS_ZH.get(r['verdict'], '模块积木')}",
+                    signal_fn=lambda r: f"{_ROLE_LABELS_ZH.get(r['verdict'], '模块')} · {len(r.get('paths') or [])} 条关键路径 · ★{r['stars']:,}",
+                ),
+            }
+        )
+
+    # Optional extra custom lenses supplied by LLM Curator
+    existing_ids = {ly["id"] for ly in lenses}
+    for extra in curated_doc.extra_lenses:
+        if not extra.picks or extra.id in existing_ids:
+            continue
+        extra_picks_out: list[dict[str, Any]] = []
+        for idx, p in enumerate(extra.picks[:10], start=1):
+            rl = p.repo_full_name.lower()
+            base = repos_index.get(rl)
+            if base is None:
+                rec = repos_map.get(rl) or RepoRecord(repo_full_name=p.repo_full_name)
+                hits = hits_grouped.get(rl, [])
+                base = {
+                    "repo": rec.repo_full_name,
+                    "url": rec.html_url or f"https://github.com/{rec.repo_full_name}",
+                    "stars": rec.stars,
+                    "lang": rec.primary_lang or "",
+                    "license": rec.license_spdx or "无协议",
+                    "has_license": bool(rec.license_spdx and rec.license_spdx.upper() not in {"NOASSERTION", "NONE"}),
+                    "pushed": (rec.pushed_at or "")[:7],
+                    "readme_len": rec.readme_length,
+                    "risk_tags": _compact_risk_tags(rec),
+                    "channels": sorted({str(h["channel"]) for h in hits}),
+                    "paths": filter_signal_tree_entries(rec.root_entries, limit=4),
+                    "verdict": "direct_peer",
+                    "category": "",
+                    "subtasks": [],
+                }
+            extra_picks_out.append(
+                _enrich_pick_dict(
+                    idx,
+                    base,
+                    slot_label=p.slot_label or extra.label,
+                    fit_reason=p.fit_reason,
+                    takeaway_paths=p.takeaway_paths,
+                    caveat=p.caveat,
+                    rank_signal=extra.algorithm_tag or "专题定制策展",
+                )
+            )
+        lenses.append(
+            {
+                "id": extra.id,
+                "label": extra.label,
+                "algorithm_tag": extra.algorithm_tag or "LLM 专题策展",
+                "rationale": extra.rationale or "按专项视角从合格库中定制精选。",
+                "picks": extra_picks_out,
+            }
+        )
+        existing_ids.add(extra.id)
+
+    # Cross-lens consensus annotations: which lenses surfaced each repo?
+    repo_to_lenses: dict[str, list[str]] = {}
+    for ly in lenses:
+        lbl = ly["label"]
+        for p in ly["picks"]:
+            rl = p["repo"].lower()
+            lst = repo_to_lenses.setdefault(rl, [])
+            if lbl not in lst:
+                lst.append(lbl)
+
+    for ly in lenses:
+        for p in ly["picks"]:
+            p["matched_lenses"] = list(repo_to_lenses.get(p["repo"].lower(), [ly["label"]]))
+
+    return lenses
+
+
 def build_report_payload(
     session: dict[str, Any],
     matrix: QueryMatrix | None,
@@ -188,10 +616,12 @@ def build_report_payload(
     core_evals = [e for e in valuable_evals if e.verdict in CORE_VERDICTS]
     backup_evals = [e for e in valuable_evals if e.verdict == "qualified_backup"]
 
-    if curated is None or not curated.picks:
+    has_explicit_curator = bool(curated is not None and curated.picks)
+    if not has_explicit_curator:
         curated_doc = _auto_curate_picks(goal, matrix, repos_map, hits_grouped, core_evals)
     else:
-        # Clamp strictly to at most 10 spotlight picks on Page 1
+        assert curated is not None
+        # Clamp strictly to at most 10 spotlight picks per lens on Page 1
         curated_doc = curated.model_copy(update={"picks": curated.picks[:10]})
 
     # Build serialized repo list (all valuable repos — zero blind drop)
@@ -245,7 +675,7 @@ def build_report_payload(
     }
     repos_out.sort(key=lambda x: (role_rank.get(x["verdict"], 9), -x["rrf"], -x["stars"], x["repo"].lower()))
 
-    # Enrich curated picks with full repo metadata
+    # Enrich curated primary picks with full repo metadata
     picks_out: list[dict[str, Any]] = []
     for idx, p in enumerate(curated_doc.picks, start=1):
         rl = p.repo_full_name.lower()
@@ -260,32 +690,42 @@ def build_report_payload(
                 "stars": rec.stars,
                 "lang": rec.primary_lang or "",
                 "license": rec.license_spdx or "无协议",
+                "has_license": bool(
+                    rec.license_spdx and rec.license_spdx.upper() not in {"NOASSERTION", "NONE"}
+                ),
                 "pushed": (rec.pushed_at or "")[:7],
+                "readme_len": rec.readme_length,
                 "risk_tags": _compact_risk_tags(rec),
                 "channels": channels,
                 "paths": filter_signal_tree_entries(rec.root_entries, limit=4),
                 "verdict": "direct_peer",
+                "category": "",
                 "subtasks": [],
             }
         picks_out.append(
-            {
-                "index": idx,
-                "repo": base["repo"],
-                "url": base["url"],
-                "slot_label": p.slot_label or "推荐参考",
-                "fit_reason": p.fit_reason,
-                "takeaway_paths": p.takeaway_paths or base.get("paths") or [],
-                "caveat": p.caveat,
-                "stars": base["stars"],
-                "lang": base["lang"],
-                "license": base["license"],
-                "pushed": base["pushed"],
-                "risk_tags": base["risk_tags"],
-                "channels": base["channels"],
-                "verdict": base["verdict"],
-                "subtasks": base["subtasks"],
-            }
+            _enrich_pick_dict(
+                idx,
+                base,
+                slot_label=p.slot_label or "推荐参考",
+                fit_reason=p.fit_reason,
+                takeaway_paths=p.takeaway_paths or base.get("paths") or [],
+                caveat=p.caveat,
+            )
         )
+
+    # Assemble multi-dimensional recommendation lenses
+    pick_lenses = _build_multi_lens_picks(
+        curated_doc=curated_doc,
+        has_explicit_curator=has_explicit_curator,
+        repos_out=repos_out,
+        repos_index=repos_index,
+        repos_map=repos_map,
+        hits_grouped=hits_grouped,
+        primary_picks_out=picks_out,
+    )
+    unique_curated_repos = {
+        p["repo"].lower() for ly in pick_lenses for p in ly.get("picks", [])
+    }
 
     # Channel contribution audit
     ch_unique: dict[str, set[str]] = {}
@@ -378,6 +818,8 @@ def build_report_payload(
         "strategy_note": curated_doc.strategy_note,
         "landscape_layers": layers_out,
         "picks": picks_out,
+        "pick_lenses": pick_lenses,
+        "unique_curated_count": len(unique_curated_repos),
         "subtasks": subtasks_out,
         "categories": categories_out,
         "repos": repos_out,
@@ -601,6 +1043,86 @@ _HTML_TEMPLATE = r"""<!doctype html>
     border: 1px solid var(--border);
     color: var(--ink-2);
     margin-top: 3px;
+  }
+
+  /* Page 1 Multi-Lens Switcher */
+  .lens-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 8px 0 10px;
+  }
+  .lens-btn {
+    background: transparent;
+    border: 1px solid var(--border-strong);
+    color: var(--ink-2);
+    padding: 6px 12px;
+    font-size: 13px;
+    font-weight: 500;
+    border-radius: 2px;
+    cursor: pointer;
+    font-family: var(--font-sans);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+  .lens-btn:hover { background: var(--surface); color: var(--ink); }
+  .lens-btn.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #FFFFFF;
+  }
+  .lens-cnt {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    opacity: 0.78;
+  }
+  .lens-meta-bar {
+    background: var(--surface);
+    border-left: 2px solid var(--border-strong);
+    padding: 9px 14px;
+    margin: 0 0 18px;
+    font-size: 13px;
+    color: var(--ink-2);
+  }
+  .lens-algo {
+    display: block;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--accent);
+    margin-bottom: 2px;
+  }
+  .rank-signal {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--ink-3);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    padding: 1px 6px;
+    border-radius: 2px;
+  }
+  .consensus-tag {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.3;
+    padding: 1px 6px;
+    border-radius: 2px;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border: 1px solid #C9D8E8;
+  }
+  .unique-tag {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.3;
+    padding: 1px 6px;
+    border-radius: 2px;
+    color: var(--ink-2);
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
   }
 
   .pick-list {
@@ -1039,6 +1561,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
 
   const state = {
     tab: "picks",
+    pickLens: (DATA.pick_lenses && DATA.pick_lenses.length) ? DATA.pick_lenses[0].id : "goal",
     subtaskFilter: "ALL",
     q: "",
     tier: "all",
@@ -1093,8 +1616,11 @@ _HTML_TEMPLATE = r"""<!doctype html>
   }
 
   function renderTabs() {
+    const lensCnt = (DATA.pick_lenses && DATA.pick_lenses.length > 1)
+      ? DATA.pick_lenses.length + " 维"
+      : DATA.picks.length;
     const tabs = [
-      { id: "picks", label: "精选推荐", count: DATA.picks.length },
+      { id: "picks", label: "精选推荐", count: lensCnt },
       { id: "subtasks", label: "子任务矩阵", count: DATA.subtasks.length || DATA.meta.total_core },
       { id: "all", label: "全部候选台账", count: DATA.repos.length },
       { id: "audit", label: "召回与覆盖审计", count: DATA.channels.length }
@@ -1161,7 +1687,35 @@ _HTML_TEMPLATE = r"""<!doctype html>
         '</section>';
     }
 
-    const itemsHtml = DATA.picks.map(p => {
+    const lenses = (DATA.pick_lenses && DATA.pick_lenses.length)
+      ? DATA.pick_lenses
+      : [{ id: "goal", label: "目标综合", algorithm_tag: "目标精选", rationale: "", picks: DATA.picks || [] }];
+    const activeLens = lenses.find(l => l.id === state.pickLens) || lenses[0];
+    state.pickLens = activeLens.id;
+    const activePicks = activeLens.picks || [];
+    const uniqCnt = DATA.unique_curated_count || activePicks.length;
+
+    const lensHeading = lenses.length > 1
+      ? '多维度精选推荐（' + lenses.length + ' 个算法视角 · 共覆盖 ' + uniqCnt + ' 个不重复精选仓）'
+      : '目标精选推荐（' + activePicks.length + ' 仓）';
+
+    const lensBarHtml = lenses.length > 1
+      ? '<div class="lens-bar" role="tablist" aria-label="推荐维度切换">' +
+        lenses.map(ly =>
+          '<button class="lens-btn ' + (ly.id === activeLens.id ? "active" : "") + '" data-lens="' + esc(ly.id) + '" role="tab" aria-selected="' + (ly.id === activeLens.id ? "true" : "false") + '">' +
+            esc(ly.label) + '<span class="lens-cnt">' + (ly.picks ? ly.picks.length : 0) + '</span>' +
+          '</button>'
+        ).join("") + '</div>'
+      : '';
+
+    const lensMetaHtml = (activeLens.algorithm_tag || activeLens.rationale)
+      ? '<div class="lens-meta-bar">' +
+          (activeLens.algorithm_tag ? '<span class="lens-algo">推荐口径 · ' + esc(activeLens.algorithm_tag) + '</span>' : '') +
+          '<span>' + esc(activeLens.rationale || "") + '</span>' +
+        '</div>'
+      : '';
+
+    const itemsHtml = activePicks.map(p => {
       const checked = state.selected.has(p.repo) ? "checked" : "";
       const metaParts = [
         "★" + fmtStars(p.stars),
@@ -1173,6 +1727,14 @@ _HTML_TEMPLATE = r"""<!doctype html>
       const pathsHtml = (p.takeaway_paths && p.takeaway_paths.length)
         ? '<div class="path-list">' + p.takeaway_paths.map(fp => '<span class="path-chip">' + esc(fp) + '</span>').join("") + '</div>'
         : '<span style="color:var(--ink-3)">直接查看仓库根目录与 README</span>';
+      const catBadge = p.category ? '<span class="cat-chip" style="margin-top:0">' + esc(p.category) + '</span>' : '';
+      const sigBadge = p.rank_signal ? '<span class="rank-signal">' + esc(p.rank_signal) + '</span>' : '';
+      let crossBadge = "";
+      if (lenses.length > 1 && p.matched_lenses && p.matched_lenses.length >= 2) {
+        crossBadge = '<span class="consensus-tag">跨维度共识 · ' + p.matched_lenses.length + ' 维（' + esc(p.matched_lenses.join(" / ")) + '）</span>';
+      } else if (lenses.length > 1 && activeLens.id !== "goal") {
+        crossBadge = '<span class="unique-tag">本维度独有发现</span>';
+      }
 
       return (
         '<article class="pick-item">' +
@@ -1180,6 +1742,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
             '<div class="pick-left">' +
               '<span class="pick-num">' + pad2(p.index) + '</span>' +
               '<span class="pick-slot">' + esc(p.slot_label) + '</span>' +
+              catBadge +
             '</div>' +
             '<label class="check-toggle"><input type="checkbox" class="repo-check" data-repo="' + esc(p.repo) + '" ' + checked + ' /> 选入检出清单</label>' +
           '</div>' +
@@ -1187,10 +1750,12 @@ _HTML_TEMPLATE = r"""<!doctype html>
             '<a class="pick-repo-link" href="' + safeUrl(p.url) + '" target="_blank" rel="noopener">' +
               esc(p.repo) + '<span class="arrow">↗</span>' +
             '</a>' +
+            sigBadge +
           '</div>' +
           '<div class="pick-stats">' +
             '<span>' + esc(metaParts) + '</span>' +
             (chStr ? '<span>' + esc(chStr) + '</span>' : '') +
+            crossBadge +
             renderRiskTags(p.risk_tags) +
           '</div>' +
           '<div class="pick-body">' +
@@ -1202,10 +1767,10 @@ _HTML_TEMPLATE = r"""<!doctype html>
       );
     }).join("");
 
-    const restCount = Math.max(0, DATA.repos.length - DATA.picks.length);
+    const restCount = Math.max(0, DATA.repos.length - uniqCnt);
     const footerHtml =
       '<div class="picks-footer">' +
-        '<span>其余 ' + restCount + ' 个合规仓库已归档至子页面：</span>' +
+        '<span>全库 ' + DATA.repos.length + ' 个合规仓库（含其余 ' + restCount + ' 仓）已完整归档至子页面：</span>' +
         '<button class="text-link-btn" id="go-subtasks">按子任务浏览核心仓 (' + DATA.meta.total_core + ')</button>' +
         '<button class="text-link-btn" id="go-all">筛选全部候选台账 (' + DATA.repos.length + ')</button>' +
       '</div>';
@@ -1214,10 +1779,18 @@ _HTML_TEMPLATE = r"""<!doctype html>
     root.innerHTML =
       strategyHtml +
       landscapeHtml +
-      '<div class="landscape-heading" style="margin-bottom:4px"><h2>目标精选推荐（' + DATA.picks.length + ' 仓）</h2></div>' +
+      '<div class="landscape-heading" style="margin-bottom:4px"><h2>' + esc(lensHeading) + '</h2></div>' +
+      lensBarHtml +
+      lensMetaHtml +
       '<section class="pick-list">' + itemsHtml + '</section>' +
       footerHtml;
     bindCheckboxes(root);
+    root.querySelectorAll(".lens-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state.pickLens = btn.dataset.lens;
+        renderPicksView();
+      });
+    });
     root.querySelectorAll(".landscape-jump").forEach(btn => {
       btn.addEventListener("click", () => {
         const ly = DATA.landscape_layers[Number(btn.dataset.lidx)];

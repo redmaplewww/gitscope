@@ -233,10 +233,21 @@ class LandscapeLayer(BaseModel):
     filter_category: str = ""
 
 
+class PickLens(BaseModel):
+    """One recommendation dimension (lens) displayed in the Page 1 multi-lens switcher."""
+
+    id: str
+    label: str
+    algorithm_tag: str = ""
+    rationale: str = ""
+    picks: list[CuratedPick] = Field(default_factory=list)
+
+
 class CuratedPicksDoc(BaseModel):
-    """Curator output powering the editorial Page 1 landscape overview & spotlight picks."""
+    """Curator output powering the editorial Page 1 landscape overview & multi-lens spotlight picks."""
 
     title: str = ""
     strategy_note: str = ""
     landscape_layers: list[LandscapeLayer] = Field(default_factory=list)
     picks: list[CuratedPick] = Field(default_factory=list)
+    extra_lenses: list[PickLens] = Field(default_factory=list)
